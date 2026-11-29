@@ -257,7 +257,8 @@ def _stream_process(rows, headers, mapping, output, source_hash=None):
         "exact_duplicates": 0,
     }
     original = 0
-    date_values = []
+    earliest_date = None
+    latest_date = None
     try:
         with sqlite3.connect(work) as db:
             db.execute(
@@ -306,7 +307,8 @@ def _stream_process(rows, headers, mapping, output, source_hash=None):
                 if "InvoiceDate" in indexes:
                     parsed_date = _parse_date(row[indexes["InvoiceDate"]])
                     if parsed_date:
-                        date_values.append(parsed_date)
+                        earliest_date = min(earliest_date, parsed_date) if earliest_date else parsed_date
+                        latest_date = max(latest_date, parsed_date) if latest_date else parsed_date
                 if original % settings.upload_chunk_rows == 0:
                     db.commit()
                     logger.info(
@@ -361,9 +363,9 @@ def _stream_process(rows, headers, mapping, output, source_hash=None):
                 "repeated_product_lines": cleaned - db.execute("SELECT COUNT(*) FROM (SELECT invoice, product FROM lines GROUP BY invoice, product)").fetchone()[0],
                 "policy": "Streaming line-item aggregation; positive quantities retained; cancellation-prefixed invoices excluded; exact duplicate lines excluded.",
             }
-            if date_values:
-                summary["transaction_start"] = min(date_values).isoformat()
-                summary["transaction_end"] = max(date_values).isoformat()
+            if earliest_date:
+                summary["transaction_start"] = earliest_date.isoformat()
+                summary["transaction_end"] = latest_date.isoformat()
             else:
                 summary["transaction_start"] = None
                 summary["transaction_end"] = None

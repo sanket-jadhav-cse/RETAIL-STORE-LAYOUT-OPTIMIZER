@@ -5,8 +5,10 @@ import logging
 import multiprocessing
 import os
 import resource
+import signal
 import threading
 import time
+import traceback
 from datetime import date
 from uuid import UUID
 
@@ -21,6 +23,19 @@ logger = logging.getLogger(__name__)
 
 def _rss_mb():
     return round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024, 1)
+
+
+def safe_failure_reason(exc, stage="processing"):
+    """Create a short, useful client-safe reason even for empty exceptions."""
+    message = str(exc).strip()
+    if not message:
+        message = f"{type(exc).__name__} did not provide an error message"
+    # Database and filesystem exception text can contain SQL, local paths, or
+    # deployment details. Keep the persisted reason actionable but non-sensitive.
+    message = message.replace(str(settings.data_dir), "<temporary upload storage>")
+    if isinstance(exc, (ProgrammingError, SQLAlchemyError)):
+        message = "Database persistence failed; verify the schema and retry the upload"
+    return f"{type(exc).__name__} during {stage}: {message}"[:500]
 
 LOCK_ID = 240410700193
 
@@ -51,13 +66,21 @@ def process_upload_job(dataset_id):
         upload = dataset.summary.get("upload", {})
         source = settings.data_dir / "pending" / f"{dataset.checksum}.{upload.get('format', 'csv')}"
         output = source.with_suffix(".result.json")
+        stage = "initializing"
+        started = time.monotonic()
         try:
+            if not source.is_file():
+                raise FileNotFoundError(
+                    "The uploaded source file is no longer available; upload the file again"
+                )
             dataset.processing_stage = "Parsing"
+            stage = "parsing"
             session.commit()
-            logger.info("upload_processing_started", extra={"stage": "parse", "dataset_id": str(dataset.dataset_id), "rows": 0})
+            logger.info("upload_processing_started", extra={"stage": stage, "dataset_id": str(dataset.dataset_id), "rows": 0, "source_bytes": source.stat().st_size})
             parsed = parse_file(source, upload.get("format", "csv"), upload.get("mapping", {}), output)
             stats = parsed["summary"]
             dataset.processing_stage = "Persisting"
+            stage = "persisting"
             dataset.processing_rows = int(stats.get("original_records", 0))
             session.commit()
             sources = settings.data_dir / "sources"
@@ -97,14 +120,30 @@ def process_upload_job(dataset_id):
             output.unlink(missing_ok=True)
         except Exception as exc:
             session.rollback()
-            safe = str(exc)[:450]
-            failed = session.get(Dataset, UUID(dataset_id))
-            if failed:
-                failed.processing_status = "Failed"
-                failed.processing_stage = "Failed"
-                failed.processing_error = safe
-                session.commit()
-            logger.exception("upload_processing_failed", extra={"stage": "failed", "dataset_id": dataset_id})
+            safe = safe_failure_reason(exc, stage)
+            try:
+                failed = session.get(Dataset, UUID(dataset_id))
+                if failed:
+                    failed.processing_status = "Failed"
+                    failed.processing_stage = "Failed"
+                    failed.processing_error = safe
+                    session.commit()
+            except Exception:
+                session.rollback()
+                logger.exception("upload_failure_state_persist_failed", extra={"stage": "failure_persistence", "dataset_id": dataset_id})
+            logger.exception(
+                "upload_processing_failed",
+                extra={
+                    "stage": stage,
+                    "dataset_id": dataset_id,
+                    "exception_type": type(exc).__name__,
+                    "elapsed_seconds": round(time.monotonic() - started, 3),
+                    "peak_rss_mb": _rss_mb(),
+                    "source_exists": source.is_file(),
+                    "output_exists": output.is_file(),
+                    "traceback_text": traceback.format_exc(limit=12),
+                },
+            )
             output.unlink(missing_ok=True)
             source.unlink(missing_ok=True)
 
@@ -368,7 +407,7 @@ class Runner:
                     if dataset and dataset.processing_status == "Processing":
                         dataset.processing_status = "Failed"
                         dataset.processing_stage = "Failed"
-                        dataset.processing_error = "Upload processing timed out or exceeded the configured resource limit"
+                        dataset.processing_error = "Upload processing timed out or exceeded the configured resource limit; retry with a smaller file or lower-resource configuration"
             else:
                 child.join()
                 with Session.begin() as session:
@@ -376,7 +415,21 @@ class Runner:
                     if dataset and dataset.processing_status == "Processing":
                         dataset.processing_status = "Failed"
                         dataset.processing_stage = "Failed"
-                        dataset.processing_error = "Upload worker exited before completing the dataset"
+                        exit_code = child.exitcode
+                        if exit_code is None:
+                            detail = "without an exit code"
+                        elif exit_code < 0:
+                            detail = f"after signal {signal.Signals(-exit_code).name}"
+                        else:
+                            detail = f"with exit code {exit_code}"
+                        dataset.processing_error = (
+                            f"Upload worker exited before completing the dataset {detail}; "
+                            "check the server processing logs and retry"
+                        )[:500]
+                        logger.error(
+                            "upload_worker_exited",
+                            extra={"stage": "worker_exit", "dataset_id": dataset_id, "exit_code": exit_code, "peak_rss_mb": _rss_mb()},
+                        )
         finally:
             if child.is_alive():
                 self.stop_child(child)

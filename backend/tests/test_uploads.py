@@ -286,6 +286,36 @@ def test_formula_corrupt_and_empty_cleaned(client, tmp_path):
     assert not list(settings.data_dir.glob(".upload-*"))
 
 
+def test_failed_upload_can_be_reuploaded_without_duplicate_dataset(client, monkeypatch):
+    source = b"InvoiceNo,StockCode,Quantity\n1,A,1\n2,B,1\n"
+    params = {
+        "format": "csv",
+        "name": "Retryable upload",
+        "mapping": json.dumps({k: k for k in ("InvoiceNo", "StockCode", "Quantity")}),
+    }
+    first = client.post("/api/v1/datasets", params=params, content=source)
+    assert first.status_code == 202
+    dataset_id = first.json()["dataset_id"]
+    original = __import__("app.uploads", fromlist=["parse_file"]).parse_file
+
+    def empty_exception(*args, **kwargs):
+        raise RuntimeError()
+
+    monkeypatch.setattr("app.uploads.parse_file", empty_exception)
+    worker.process_upload_job(dataset_id)
+    failed = client.get(f"/api/v1/datasets/{dataset_id}/summary").json()
+    assert failed["processing_status"] == "Failed"
+    assert "RuntimeError during parsing" in failed["processing_error"]
+    monkeypatch.setattr("app.uploads.parse_file", original)
+    retried = client.post("/api/v1/datasets", params=params, content=source)
+    assert retried.status_code == 202
+    assert retried.json()["dataset_id"] == dataset_id
+    assert retried.json()["processing_status"] == "Processing"
+    assert retried.json()["processing_error"] is None
+    worker.process_upload_job(dataset_id)
+    assert client.get(f"/api/v1/datasets/{dataset_id}/summary").json()["processing_status"] == "Ready"
+
+
 def test_upload_size_and_actual_workbook_expansion(client, monkeypatch):
     import zipfile
 

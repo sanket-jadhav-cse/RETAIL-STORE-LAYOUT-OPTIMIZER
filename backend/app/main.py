@@ -326,7 +326,7 @@ async def upload_dataset(
                     Dataset.owner_id == session.info["user_id"],
                 )
             )
-            if existing:
+            if existing and existing.processing_status != "Failed":
                 return DatasetOut.model_validate(existing)
             pending = settings.data_dir / "pending"
             pending.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -334,6 +334,30 @@ async def upload_dataset(
             os.chmod(source, 0o600)
             os.replace(source, pending_target)
             logger.info("upload_job_created", extra={"stage": "queued", "dataset_id": checksum, "rows": 0})
+            upload_metadata = {
+                "source_sha256": source_hash,
+                "format": detected_format,
+                "mapping": values,
+            }
+            if existing:
+                # A failed checksum-identical upload is a safe idempotent retry:
+                # reuse the dataset identity while replacing only its pending
+                # processing input and transient state.
+                existing.name = clean_name
+                existing.description = description.strip() or None
+                existing.summary = {
+                    "upload": upload_metadata,
+                    "original_records": 0,
+                    "cleaned_records": 0,
+                    "excluded": {},
+                }
+                existing.basket_count = 0
+                existing.processing_status = "Processing"
+                existing.processing_stage = "Queued"
+                existing.processing_rows = 0
+                existing.processing_error = None
+                session.commit()
+                return DatasetOut.model_validate(existing)
             dataset = Dataset(
                 owner_id=session.info["user_id"],
                 is_shared=False,
@@ -345,9 +369,7 @@ async def upload_dataset(
                 basket_count=0,
                 summary={
                     "upload": {
-                        "source_sha256": source_hash,
-                        "format": detected_format,
-                        "mapping": values,
+                        **upload_metadata,
                     },
                     "original_records": 0,
                     "cleaned_records": 0,
