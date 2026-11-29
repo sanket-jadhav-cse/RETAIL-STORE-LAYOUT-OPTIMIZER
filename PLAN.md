@@ -1,3 +1,20 @@
+# Netlify frontend deployment preparation — 2026-11-27
+
+The owner requested a project deployment review and frontend guide, and confirmed that FastAPI will be deployed after the frontend. This entry covers local configuration/documentation preparation; no new Git publication or public deployment was requested for this step.
+
+| Work | Status | Evidence / next step |
+|---|---|---|
+| Review frontend/backend deployment boundary | Completed | Package/lockfile, public environment allowlist, hash/reset routes, Auth redirects, API prefix, CORS, health and existing hosting configuration inspected |
+| Prepare Netlify configuration and frontend-first guide | Completed | Root `netlify.toml`; `docs/netlify-frontend-deployment.md`; README and deployment links |
+| Validate using a clean current-main checkout | Completed | `c44884d`; Node 22.23.5; exact build passed without private `.env`; official config schema passed; 43 frontend tests; local production browser smoke and future HTTPS API configuration passed |
+| Publish configuration / frontend hosting verification | In Progress | Owner-provided frontend `https://retailsstores.netlify.app` returns HTTP 200; its public Supabase configuration matches the existing environment; config publication and live Auth/email checks remain pending |
+| Render backend guide and private environment preparation | Completed | Correct Python/root/build/start fields; private `.env.render` contains existing runtime values, is ignored/untracked and mode 0600; no migration credentials; CORS allowed/unapproved origin checks pass; read-only runtime DB SELECT 1 and TLS pass |
+| Backend deployment and frontend API connection | Pending | Owner must select suitable capacity/storage, transfer artifacts, stop the existing local scheduler before hosted startup, set the actual HTTPS API origin in Netlify and rebuild; no Render deployment/provisioning performed |
+
+Earlier implementation ledgers below remain historical. The current merged QA checkpoint is documented on `main` through PR #36; the existing local branch, other-session changes and stash are preserved.
+
+---
+
 # Screenshot-driven nine-page implementation — active 2026-11-27
 
 This ledger supersedes historical completion/publication permissions below. **No commits, pushes, PRs, paid provisioning, or public deployment.** Existing records and FP-Growth semantics are preserved.

@@ -54,6 +54,22 @@ async def database_error(request: Request, exc):
     )
 
 
+@app.exception_handler(HTTPException)
+async def http_error(request: Request, exc: HTTPException):
+    # Keep the historical detail string while exposing machine-readable upload errors.
+    if isinstance(exc.detail, dict):
+        message = exc.detail.get("message", "Request could not be completed")
+        code = exc.detail.get("code", "REQUEST_INVALID")
+        details = exc.detail.get("details", {})
+    else:
+        message, code, details = str(exc.detail), "REQUEST_INVALID", {}
+    return JSONResponse(
+        status_code=exc.status_code,
+        headers=exc.headers,
+        content={"detail": message, "error_code": code, "message": message, "details": details},
+    )
+
+
 def db(user=Depends(current_user)):
     with Session(info={"user_id": str(user.user_id), "identity": user}) as session:
         yield session
@@ -168,7 +184,7 @@ def summary(id: UUID, session: DB):
 @app.get("/api/v1/upload-config")
 def upload_config(user: Annotated[Identity, Depends(current_user)]):
     return {
-        "formats": ["csv", "xlsx"],
+        "formats": ["csv", "xlsx", "zip"],
         "max_bytes": settings.upload_max_bytes,
         "max_rows": settings.upload_max_rows,
         "max_columns": 40,
@@ -201,7 +217,7 @@ async def receive_upload(request, target):
 async def preview_upload(
     request: Request,
     user: Annotated[Identity, Depends(current_user)],
-    format: Annotated[str, Query(pattern="^(csv|xlsx)$")],
+    format: Annotated[str, Query(pattern="^(csv|xlsx|zip)$")],
 ):
     if not UPLOAD_SLOT.acquire(blocking=False):
         raise HTTPException(429, "Another file is being processed; retry shortly")
@@ -215,9 +231,10 @@ async def preview_upload(
                 Path(directory) / "result.json",
             )
             await receive_upload(request, source)
-            return await run_in_threadpool(
+            result = await run_in_threadpool(
                 parse_isolated, source, format, {}, output, True
             )
+            return result
     finally:
         UPLOAD_SLOT.release()
 
@@ -226,7 +243,7 @@ async def preview_upload(
 async def upload_dataset(
     request: Request,
     session: DB,
-    format: Annotated[str, Query(pattern="^(csv|xlsx)$")],
+    format: Annotated[str, Query(pattern="^(csv|xlsx|zip)$")],
     name: Annotated[str, Query(min_length=1, max_length=200)],
     mapping: Annotated[str, Query(max_length=4000)],
     description: Annotated[str, Query(max_length=1000)] = "",
@@ -292,15 +309,16 @@ def _process_upload(
         session.rollback()
         parsed = parse_isolated(source, format, values, output)
         stats = parsed["summary"]
+        detected_format = parsed.get("detected_format", preview.get("detected_format", format))
         stats["upload"] = {
             "source_sha256": source_hash,
-            "format": format,
+            "format": detected_format,
             "mapping": values,
         }
         sources = settings.data_dir / "sources"
         sources.mkdir(exist_ok=True, mode=0o700)
         basket_target = settings.data_dir / f"{checksum}.json"
-        source_target = sources / f"{checksum}.{format}"
+        source_target = sources / f"{checksum}.{detected_format}"
         for original, target in [
             (output.with_suffix(".baskets"), basket_target),
             (source, source_target),

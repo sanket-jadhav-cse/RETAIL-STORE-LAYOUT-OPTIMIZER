@@ -6,13 +6,15 @@ DATA_DIR must be on a durable volume in deployment. No remote storage provisione
 
 import csv
 import hashlib
+import io
 import json
 import os
 import subprocess
 import sys
 import threading
 import zipfile
-from pathlib import Path
+import codecs
+from pathlib import Path, PurePosixPath
 
 from app.config import settings
 from fastapi import HTTPException
@@ -30,17 +32,17 @@ ALIASES = {
     "InvoiceNo": {
         "invoiceno",
         "invoice",
-        "invoiceid",
+        "invoicenumber",
         "transactionid",
-        "transactionno",
         "orderid",
+        "basketid",
     },
-    "StockCode": {"stockcode", "productid", "productcode", "sku", "itemid"},
-    "Quantity": {"quantity", "qty"},
-    "Description": {"description", "productname", "itemname"},
-    "InvoiceDate": {"invoicedate", "transactiondate", "orderdate"},
-    "UnitPrice": {"unitprice", "price"},
-    "Country": {"country"},
+    "StockCode": {"stockcode", "sku", "productid", "itemcode", "productcode"},
+    "Quantity": {"quantity", "qty", "units", "itemquantity"},
+    "Description": {"description", "productname", "itemname", "productdescription"},
+    "InvoiceDate": {"invoicedate", "transactiondate", "orderdate", "date"},
+    "UnitPrice": {"unitprice", "price", "itemprice"},
+    "Country": {"country", "countryname"},
 }
 UPLOAD_SLOT = threading.BoundedSemaphore(1)
 MAX_COLUMNS = 40
@@ -48,16 +50,111 @@ MAX_CELL = 8192
 
 
 def normalize(value):
-    return "".join(c for c in str(value).lower() if c not in " _-")
+    return "".join(c for c in str(value).lstrip("\ufeff").strip().casefold() if c not in " _-")
 
 
 def suggest_mapping(headers):
     result = {}
     for target, aliases in ALIASES.items():
-        matches = [h for h in headers if normalize(h) in aliases]
+        exact = [h for h in headers if normalize(h) == normalize(target)]
+        matches = exact or [h for h in headers if normalize(h) in aliases]
         if len(matches) == 1:
             result[target] = matches[0]
     return result
+
+
+ASSOCIATION_COLUMNS = {
+    "rank", "producta", "namea", "productb", "nameb", "support",
+    "confidenceab", "confidenceba", "lift", "rationale",
+}
+
+
+def association_rule_schema(headers):
+    normalized = {normalize(h) for h in headers}
+    if {"InvoiceNo", "StockCode", "Quantity"}.issubset(suggest_mapping(headers)):
+        return False
+    metrics = normalized & {"support", "confidence", "confidenceab", "confidenceba", "lift"}
+    return len(metrics) >= 2 and (
+        {"producta", "productb"}.issubset(normalized)
+        or {"antecedent", "consequent"}.issubset(normalized)
+        or {"rank", "support", "lift"}.issubset(normalized)
+    )
+
+
+def _csv_encoding(path, member=None):
+    archive = zipfile.ZipFile(path) if member else None
+    raw = archive.open(member) if archive else path.open("rb")
+    try:
+        prefix = raw.read(4)
+    finally:
+        raw.close()
+        if archive:
+            archive.close()
+    if prefix.startswith(codecs.BOM_UTF8):
+        return "utf-8-sig"
+    def valid(encoding):
+        archive = zipfile.ZipFile(path) if member else None
+        stream = archive.open(member) if archive else path.open("rb")
+        decoder = codecs.getincrementaldecoder(encoding)(errors="strict")
+        try:
+            while chunk := stream.read(1024 * 1024):
+                decoder.decode(chunk, final=False)
+            decoder.decode(b"", final=True)
+            return True
+        except UnicodeDecodeError:
+            return False
+        finally:
+            stream.close()
+            if archive:
+                archive.close()
+    if valid("utf-8"):
+        return "utf-8"
+    if valid("cp1252"):
+        return "cp1252"
+    raise ValueError("The CSV is not valid UTF-8 or Windows-1252 text")
+
+
+def detect_file(path):
+    """Return (csv|xlsx, optional zip member), based on bytes and safe container inspection."""
+    with path.open("rb") as raw:
+        signature = raw.read(4)
+    if signature[:2] == b"PK":
+        try:
+            archive = zipfile.ZipFile(path)
+            bad = archive.testzip()
+            entries = archive.infolist()
+            if bad:
+                raise ValueError("The ZIP archive is corrupted")
+            if len(entries) > 1000 or any(e.flag_bits & 1 for e in entries):
+                raise ValueError("Encrypted or oversized ZIP archives are unsupported")
+            for entry in entries:
+                normalized_name = entry.filename.replace("\\", "/")
+                path_parts = PurePosixPath(normalized_name).parts
+                if (
+                    normalized_name.startswith("/")
+                    or ".." in path_parts
+                    or (entry.external_attr >> 16) & 0o170000 == 0o120000
+                ):
+                    raise ValueError("ZIP contains an unsafe path")
+            expanded = sum(e.file_size for e in entries)
+            if expanded > 120 * 1024**2:
+                raise ValueError("The archive expands beyond the 120 MiB parsing limit")
+            names = {e.filename.replace("\\", "/") for e in entries}
+            if "[Content_Types].xml" in names and "xl/workbook.xml" in names:
+                archive.close()
+                return "xlsx", None
+            csvs = [e for e in entries if Path(e.filename).suffix.casefold() == ".csv"]
+            if len(csvs) != 1 or any(Path(e.filename).suffix.casefold() in {".zip", ".xlsx"} for e in entries):
+                archive.close()
+                raise ValueError("ZIP must contain exactly one non-nested CSV file")
+            member = csvs[0].filename
+            archive.close()
+            return "csv", member
+        except zipfile.BadZipFile:
+            raise ValueError("The file has a ZIP signature but is not a valid archive") from None
+    if signature.startswith(b"\xd0\xcf\x11\xe0"):
+        raise ValueError("Legacy .xls workbooks are unsupported; export as XLSX")
+    return "csv", None
 
 
 def column_mapping(headers, mapping):
@@ -74,8 +171,11 @@ def column_mapping(headers, mapping):
 
 
 def file_rows(path, extension):
-    if extension == "csv":
-        stream = path.open(encoding="utf-8-sig", newline="")
+    detected, member = detect_file(path)
+    if detected == "csv":
+        archive = zipfile.ZipFile(path) if member else None
+        binary = archive.open(member) if archive else path.open("rb")
+        stream = io.TextIOWrapper(binary, encoding=_csv_encoding(path, member), newline="")
         try:
             sample = stream.read(65536)
             if not sample.strip() or "\x00" in sample:
@@ -89,6 +189,8 @@ def file_rows(path, extension):
             yield from csv.reader(stream, dialect=dialect, strict=True)
         finally:
             stream.close()
+            if archive:
+                archive.close()
     else:
         import defusedxml  # noqa: F401  # Enables openpyxl's safe XML parser.
 
@@ -123,6 +225,7 @@ def file_rows(path, extension):
 
 def parse_file(path, extension, mapping, output, preview=False):
     rows = file_rows(path, extension)
+    detected_format, _ = detect_file(path)
     try:
         first = next(rows, None)
         if not first:
@@ -139,8 +242,14 @@ def parse_file(path, extension, mapping, output, preview=False):
         normalized = [normalize(h) for h in headers]
         if len(normalized) != len(set(normalized)):
             raise ValueError("Duplicate column headers are ambiguous; rename them")
+        if association_rule_schema(headers):
+            raise ValueError(
+                "This file contains association-rule results rather than raw retail transactions. "
+                "Please upload a transaction dataset containing InvoiceNo, StockCode, and Quantity."
+            )
         records = []
-        limit = 20 if preview else settings.upload_max_rows
+        row_count = 0
+        limit = settings.upload_max_rows
         for row in rows:
             if not any(v is not None and str(v).strip() for v in row):
                 continue
@@ -150,11 +259,11 @@ def parse_file(path, extension, mapping, output, preview=False):
                 )
             if any(len(str(v)) > MAX_CELL for v in row if v is not None):
                 raise ValueError("A cell exceeds the 8192-character limit")
-            if len(records) >= limit:
-                if preview:
-                    break
+            row_count += 1
+            if row_count > limit:
                 raise ValueError(f"File exceeds the {limit:,}-row processing limit")
-            records.append(row)
+            if not preview or len(records) < 8:
+                records.append(row)
         if not records:
             raise ValueError("The file contains headers but no transaction rows")
         if preview:
@@ -165,6 +274,7 @@ def parse_file(path, extension, mapping, output, preview=False):
                 ],
                 mapping=suggest_mapping(headers),
                 sample_limit=8,
+                detected_format=detected_format,
             )
         else:
             import pandas as pd
@@ -172,6 +282,11 @@ def parse_file(path, extension, mapping, output, preview=False):
 
             mapping = column_mapping(headers, mapping)
             frame = pd.DataFrame(records, columns=headers)
+            for field in ("InvoiceNo", "StockCode", "Quantity"):
+                if field == "Quantity":
+                    values = pd.to_numeric(frame[mapping[field]], errors="coerce")
+                    if values.notna().sum() == 0:
+                        raise ValueError("Quantity contains no valid numeric values")
             frame = frame[list(mapping.values())].rename(
                 columns={v: k for k, v in mapping.items()}
             )
@@ -191,7 +306,9 @@ def parse_file(path, extension, mapping, output, preview=False):
             with output.with_suffix(".baskets").open("w") as stream:
                 json.dump(baskets, stream)
             result = dict(products=products, summary=summary)
+            result["detected_format"] = detected_format
         output.write_text(json.dumps(result, default=str))
+        return result
     finally:
         rows.close()
 

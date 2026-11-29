@@ -1,5 +1,9 @@
 # Deployment and operations
 
+For the frontend-first Netlify setup, follow [the Netlify frontend guide](netlify-frontend-deployment.md). The root [netlify.toml](../netlify.toml) builds only `frontend/dist`; FastAPI and durable dataset storage require a separate backend deployment.
+
+For the backend service form, private environment import, artifact transfer and single-worker cutover, follow [the Render backend guide](render-backend-deployment.md).
+
 No public deployment, paid resource provisioning, Git commit, push or PR was performed for this change.
 
 ## Existing installation

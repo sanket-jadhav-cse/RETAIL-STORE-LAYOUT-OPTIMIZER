@@ -32,16 +32,21 @@ export default function DatasetUpload({ onReady, onNavigate }) {
     inFlight = useRef(false),
     client = useQueryClient();
   const max = configuration.data?.max_bytes;
+  const mappedValues = Object.values(mapping).filter(Boolean);
+  const mappingValid =
+    fields.slice(0, 3).every((field) => mapping[field]) &&
+    new Set(mappedValues).size === mappedValues.length;
   function choose(next) {
     if (busy || !next) return;
     setError("");
     setPreview(null);
+    setMapping({});
     setReady(null);
     setStage(0);
     setProgress(null);
     const extension = next.name.split(".").pop().toLowerCase();
-    if (!["csv", "xlsx"].includes(extension)) {
-      setError("Select a CSV or XLSX file.");
+    if (!["csv", "xlsx", "zip"].includes(extension)) {
+      setError("Select a CSV or XLSX file; ZIP archives are also accepted.");
       return;
     }
     if (next.size === 0) {
@@ -219,7 +224,7 @@ export default function DatasetUpload({ onReady, onNavigate }) {
                     <Icon name="upload" />
                     <strong>Drag and drop a file here</strong>
                     <span className="muted">
-                      CSV or XLSX ·{" "}
+                      CSV, XLSX, or ZIP ·{" "}
                       {max
                         ? `Maximum ${(max / 1024 ** 2).toFixed(0)} MiB`
                         : "Checking upload limit…"}
@@ -228,7 +233,7 @@ export default function DatasetUpload({ onReady, onNavigate }) {
                       ref={input}
                       type="file"
                       className="sr-only"
-                      accept=".csv,.xlsx"
+                      accept=".csv,.xlsx,.zip"
                       aria-label="Transaction file"
                       disabled={busy}
                       onChange={(e) => choose(e.target.files[0])}
@@ -258,6 +263,9 @@ export default function DatasetUpload({ onReady, onNavigate }) {
                         disabled={busy}
                         onClick={() => {
                           setFile(null);
+                          setPreview(null);
+                          setMapping({});
+                          setError("");
                           input.current.value = "";
                         }}
                       >
@@ -272,6 +280,9 @@ export default function DatasetUpload({ onReady, onNavigate }) {
                   <p className="muted">
                     Confirm each source column. InvoiceNo, StockCode and
                     Quantity are required; other fields are optional.
+                  </p>
+                  <p className="muted">
+                    Detected format: {(preview.detected_format || "unknown").toUpperCase()}
                   </p>
                   <div className="column-mapping">
                     {fields.map((target, i) => (
@@ -292,16 +303,29 @@ export default function DatasetUpload({ onReady, onNavigate }) {
                           }
                         >
                           <option value="">
-                            {i < 3 ? "Select source column" : "Not provided"}
+                            {i < 3 ? "Select column" : "Not mapped"}
                           </option>
                           {preview.columns.map((h) => (
-                            <option value={h} key={h}>
+                            <option
+                              value={h}
+                              key={h}
+                              disabled={Object.entries(mapping).some(
+                                ([other, value]) => other !== target && value === h,
+                              )}
+                            >
                               {h}
                             </option>
                           ))}
                         </select>
                       </label>
                     ))}
+                  </div>
+                  <div className="muted" role="status">
+                    {fields.slice(0, 3).every((field) => mapping[field]) &&
+                    new Set(Object.values(mapping).filter(Boolean)).size ===
+                      Object.values(mapping).filter(Boolean).length
+                      ? "Mapping is valid. All required fields are ready."
+                      : "Select each required source column exactly once."}
                   </div>
                   <div
                     className="table-scroll"
@@ -364,7 +388,7 @@ export default function DatasetUpload({ onReady, onNavigate }) {
                 <button
                   type="submit"
                   className="button primary"
-                  disabled={busy || !file || !max}
+                  disabled={busy || !file || !max || (stage === 1 && !mappingValid)}
                 >
                   {busy ? (
                     <>

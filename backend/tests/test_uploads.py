@@ -35,9 +35,9 @@ def test_description_and_customer_not_required():
 
 
 def test_ambiguous_mapping_is_never_guessed():
-    assert "InvoiceNo" not in suggest_mapping(
-        ["InvoiceNo", "TransactionID", "ProductID", "Quantity"]
-    )
+    assert suggest_mapping(["InvoiceNo", "TransactionID", "ProductID", "Quantity"])[
+        "InvoiceNo"
+    ] == "InvoiceNo"
     with pytest.raises(ValueError, match="only once"):
         column_mapping(
             ["InvoiceNo", "Quantity"],
@@ -47,6 +47,41 @@ def test_ambiguous_mapping_is_never_guessed():
                 "Quantity": "Quantity",
             },
         )
+
+
+def test_mapping_normalizes_headers_and_rejects_rule_exports(tmp_path):
+    assert suggest_mapping([" invoice-no ", "stock_code", "ITEM-QUANTITY"])[
+        "InvoiceNo"
+    ] == " invoice-no "
+    assert suggest_mapping([" invoice-no ", "stock_code", "ITEM-QUANTITY"])[
+        "StockCode"
+    ] == "stock_code"
+    assert suggest_mapping([" invoice-no ", "stock_code", "ITEM-QUANTITY"])[
+        "Quantity"
+    ] == "ITEM-QUANTITY"
+    source = tmp_path / "rules.csv"
+    source.write_text(
+        "rank,product_a,name_a,product_b,name_b,support,confidence_a_b,confidence_b_a,lift,rationale\n"
+        "1,A,Apple,B,Bread,0.2,0.5,0.4,1.2,example\n"
+    )
+    with pytest.raises(ValueError, match="association-rule"):
+        parse_file(source, "csv", {}, tmp_path / "output", preview=True)
+
+
+def test_zip_named_csv_and_cp1252_csv(tmp_path):
+    import zipfile
+
+    archive = tmp_path / "online_retail2.csv"
+    with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as output:
+        output.writestr(
+            "online_retail.csv",
+            "InvoiceNo,StockCode,Description,Quantity\n1,A,Caf\u00e9,1\n".encode(),
+        )
+    result = parse_file(archive, "csv", {}, tmp_path / "zip-output", preview=True)
+    assert result["detected_format"] == "csv"
+    cp = tmp_path / "legacy.csv"
+    cp.write_bytes("InvoiceNo,StockCode,Description,Quantity\n1,A,Caf\xe9,1\n".encode("cp1252"))
+    assert parse_file(cp, "csv", {}, tmp_path / "cp-output", preview=True)["sample"][0][2] == "Café"
 
 
 @pytest.mark.parametrize("format", ["csv", "xlsx"])
