@@ -32,6 +32,7 @@ def test_additive_migration_and_pooled_identity():
                 "004_run_names.py",
                 "005_owner_history_index.py",
                 "006_submission_identity.py",
+                "007_dataset_processing_state.py",
             ]:
                 spec = importlib.util.spec_from_file_location(
                     "migration_test", Path("migrations/versions") / filename
@@ -74,6 +75,17 @@ def test_additive_migration_and_pooled_identity():
             assert legacy.run_id == uuid.UUID(int=99)
             assert legacy.owner_id is None
             assert legacy.name.startswith("Market Basket Analysis")
+            processing_columns = conn.execute(
+                text(
+                    f"SELECT column_name FROM information_schema.columns WHERE table_schema='{schema}' AND table_name='datasets' AND column_name LIKE 'processing_%'"
+                )
+            ).scalars().all()
+            assert set(processing_columns) == {
+                "processing_status",
+                "processing_stage",
+                "processing_rows",
+                "processing_error",
+            }
             conn.execute(text(f"CREATE ROLE {role} NOLOGIN"))
             conn.execute(text(f"GRANT {role} TO CURRENT_USER"))
             conn.execute(text(f"GRANT USAGE ON SCHEMA {schema} TO {role}"))

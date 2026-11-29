@@ -14,7 +14,7 @@ from app.config import MaintenanceSession as Session
 from app.config import engine, settings
 from app.models import Adjacency, AssociationRule, Dataset, MiningRun, Product, now
 from sqlalchemy import select, text, update
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import ProgrammingError, SQLAlchemyError
 
 logger = logging.getLogger(__name__)
 
@@ -329,16 +329,26 @@ class Runner:
                 self.reconnect()
 
     def process_next_upload(self):
-        with Session.begin() as session:
-            dataset = session.scalar(
-                select(Dataset)
-                .where(Dataset.processing_status == "Processing")
-                .order_by(Dataset.imported_at)
-                .limit(1)
-            )
-            if not dataset:
-                return False
-            dataset_id = str(dataset.dataset_id)
+        try:
+            with Session.begin() as session:
+                dataset = session.scalar(
+                    select(Dataset)
+                    .where(Dataset.processing_status == "Processing")
+                    .order_by(Dataset.imported_at)
+                    .limit(1)
+                )
+        except ProgrammingError as exc:
+            if "column datasets." in str(exc).lower():
+                self.ready = False
+                self.state = "schema_incompatible"
+                self.stop_event.set()
+                logger.error("scheduler_stopped_for_schema_mismatch", extra={"stage": "schema", "state": self.state})
+                self.release_connection()
+                return True
+            raise
+        if not dataset:
+            return False
+        dataset_id = str(dataset.dataset_id)
         logger.info("upload_processing_claimed", extra={"stage": "claimed", "dataset_id": dataset_id, "rows": 0})
         child = multiprocessing.get_context("spawn").Process(
             target=execute_upload, args=(dataset_id,)
