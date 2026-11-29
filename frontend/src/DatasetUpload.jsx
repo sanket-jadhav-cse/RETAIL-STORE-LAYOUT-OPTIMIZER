@@ -69,7 +69,17 @@ export default function DatasetUpload({ onReady, onNavigate }) {
       );
   }
   async function waitForProcessing(dataset) {
-    if (!dataset?.dataset_id || dataset.processing_status !== "Processing") return dataset;
+    const initialStatus = String(dataset?.processing_status || "").toLowerCase();
+    if (!dataset?.dataset_id || initialStatus === "ready") return dataset;
+    if (initialStatus === "failed") {
+      const terminal = new Error(
+        dataset.processing_error ||
+          "Dataset processing failed without a reported reason. Upload the file again.",
+      );
+      terminal.code = "DATASET_PROCESSING_FAILED";
+      throw terminal;
+    }
+    if (initialStatus !== "processing" && initialStatus !== "queued") return dataset;
     let transientFailures = 0;
     for (let attempt = 0; attempt < 240; attempt += 1) {
       try {
@@ -77,12 +87,21 @@ export default function DatasetUpload({ onReady, onNavigate }) {
           timeout: 20000,
         });
         transientFailures = 0;
-        if (data.processing_status === "Ready") return data;
-        if (data.processing_status === "Failed") {
-          throw new Error(data.processing_error || "Dataset processing failed. Upload the file again after correcting the source data.");
+        const processingStatus = String(data.processing_status || "").toLowerCase();
+        if (processingStatus === "ready") return data;
+        if (processingStatus === "failed") {
+          const terminal = new Error(
+            data.processing_error ||
+              "Dataset processing failed without a reported reason. Upload the file again.",
+          );
+          terminal.code = "DATASET_PROCESSING_FAILED";
+          // Terminal application failures must bypass the transient-network
+          // recovery path and stop polling immediately.
+          throw terminal;
         }
         setStatus(data.processing_stage ? `${data.processing_stage} dataset…` : "Processing dataset…");
       } catch (pollError) {
+        if (pollError.code === "DATASET_PROCESSING_FAILED") throw pollError;
         if (pollError.response && pollError.response.status < 500) throw pollError;
         transientFailures += 1;
         if (transientFailures >= 5) throw pollError;
@@ -397,12 +416,19 @@ export default function DatasetUpload({ onReady, onNavigate }) {
                 </div>
               )}
               <div className="form-actions">
-                {stage === 1 ? (
+                {stage === 1 || (stage === 2 && error) ? (
                   <button
                     type="button"
                     className="button secondary"
                     disabled={busy}
-                    onClick={() => setStage(0)}
+                    onClick={() => {
+                      setStage(0);
+                      setPreview(null);
+                      setMapping({});
+                      setReady(null);
+                      setError("");
+                      setStatus("");
+                    }}
                   >
                     Choose another file
                   </button>

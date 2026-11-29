@@ -115,3 +115,44 @@ it("rejects empty and unsupported file selections without sending them", async (
   expect(screen.getByRole("alert")).toHaveTextContent("CSV or XLSX");
   expect(api.post).not.toHaveBeenCalled();
 });
+it("stops polling immediately when the backend reports a terminal failure", async () => {
+  api.post.mockImplementation((path) =>
+    path.endsWith("preview")
+      ? Promise.resolve({
+          data: {
+            columns: ["InvoiceNo", "StockCode", "Quantity"],
+            sample: [["1", "A", "1"]],
+            mapping: {
+              InvoiceNo: "InvoiceNo",
+              StockCode: "StockCode",
+              Quantity: "Quantity",
+            },
+          },
+        })
+      : Promise.resolve({ data: { dataset_id: "failed-job", processing_status: "Processing" } }),
+  );
+  api.get.mockImplementation((path) =>
+    path.includes("upload-config")
+      ? Promise.resolve({ data: { max_bytes: 52428800 } })
+      : Promise.resolve({
+          data: {
+            processing_status: "Failed",
+            processing_stage: "Failed",
+            processing_error: "FileNotFoundError during parsing: source is unavailable",
+          },
+        }),
+  );
+  renderUpload();
+  await screen.findByText(/Maximum 50 MiB/);
+  fireEvent.change(screen.getByLabelText("Transaction file"), {
+    target: { files: [new File(["InvoiceNo,StockCode,Quantity\n1,A,1"], "input.csv")] },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Validate & Continue" }));
+  await screen.findByText("Preview and map columns");
+  fireEvent.click(screen.getByRole("button", { name: "Upload & Process" }));
+  await waitFor(() =>
+    expect(screen.getByRole("alert")).toHaveTextContent("source is unavailable"),
+  );
+  expect(screen.queryByText("Reconnecting to processing job…")).not.toBeInTheDocument();
+  expect(api.get).toHaveBeenCalledTimes(2);
+});

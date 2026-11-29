@@ -67,3 +67,14 @@ def test_child_that_ignores_termination_is_killed_and_reaped():
     worker.Runner.stop_child(child)
     assert child.terminated and child.killed
     assert not child.is_alive() and child.joins >= 2
+
+
+def test_failure_reason_has_type_and_stage_when_exception_message_is_empty():
+    reason = worker.safe_failure_reason(RuntimeError(), "parsing")
+    assert reason == "RuntimeError during parsing: RuntimeError did not provide an error message"
+
+
+def test_database_failure_reason_does_not_expose_sql_or_connection_details():
+    reason = worker.safe_failure_reason(SQLAlchemyError("password=secret host=db.example"), "persisting")
+    assert reason == "SQLAlchemyError during persisting: Database persistence failed; verify the schema and retry the upload"
+    assert "secret" not in reason
