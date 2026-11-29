@@ -37,5 +37,5 @@ def test_connection_pool_limits_are_bounded():
 
 def test_cors_origins_ignore_deployment_whitespace_and_trailing_slashes():
     assert parse_cors_origins(
-        " http://localhost:5173/ , https://retailsstores.netlify.app "
-    ) == ["http://localhost:5173", "https://retailsstores.netlify.app"]
+        " http://localhost:5173/ , https://dashboard.example.test "
+    ) == ["http://localhost:5173", "https://dashboard.example.test"]
