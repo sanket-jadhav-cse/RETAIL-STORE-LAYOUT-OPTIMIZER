@@ -12,7 +12,7 @@ from typing import Annotated
 from uuid import UUID
 
 from app.auth import Identity, current_user
-from app.config import Session, engine, settings
+from app.config import Session, engine, parse_cors_origins, settings
 from app.models import Adjacency, AssociationRule, Dataset, MiningRun, Product
 from app.schemas import DatasetOut, DatasetUpdate, RunHistory, RunInput, RunName, RunOut
 from app.uploads import UPLOAD_SLOT, column_mapping, parse_isolated, storage_identity
@@ -38,10 +38,11 @@ async def lifespan(app):
 
 
 app = FastAPI(title="Retail Store Layout Optimizer", version="1.0.0", lifespan=lifespan)
+cors_origins = parse_cors_origins(settings.cors_allowed_origins)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=settings.cors_allowed_origins.split(","),
-    allow_methods=["GET", "POST", "PATCH"],
+    allow_origins=cors_origins,
+    allow_methods=["GET", "POST", "PATCH", "OPTIONS"],
     allow_headers=["Content-Type", "Authorization", "Idempotency-Key"],
 )
 

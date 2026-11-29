@@ -1,6 +1,6 @@
 import jwt
 import pytest
-from app.config import Settings
+from app.config import Settings, parse_cors_origins
 from pydantic import ValidationError
 
 
@@ -33,3 +33,9 @@ def test_connection_pool_limits_are_bounded():
     ]:
         with pytest.raises(ValidationError):
             Settings(_env_file=None, **{field: value})
+
+
+def test_cors_origins_ignore_deployment_whitespace_and_trailing_slashes():
+    assert parse_cors_origins(
+        " http://localhost:5173/ , https://retailsstores.netlify.app "
+    ) == ["http://localhost:5173", "https://retailsstores.netlify.app"]
