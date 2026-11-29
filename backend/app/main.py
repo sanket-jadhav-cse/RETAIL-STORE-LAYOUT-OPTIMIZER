@@ -3,8 +3,10 @@ import csv
 import hashlib
 import io
 import json
+import logging
 import os
 import tempfile
+import time
 from contextlib import asynccontextmanager
 from datetime import date
 from pathlib import Path
@@ -27,6 +29,7 @@ from sqlalchemy.orm import defer
 from starlette.concurrency import run_in_threadpool
 
 runner = Runner()
+logger = logging.getLogger(__name__)
 
 
 @asynccontextmanager
@@ -192,6 +195,7 @@ def upload_config(user: Annotated[Identity, Depends(current_user)]):
 
 
 async def receive_upload(request, target):
+    started = time.perf_counter()
     size = 0
     digest = hashlib.sha256()
     with target.open("wb") as stream:
@@ -210,6 +214,10 @@ async def receive_upload(request, target):
             ) from None
     if not size:
         raise HTTPException(422, "Select a non-empty file")
+    logger.info(
+        "upload_received",
+        extra={"stage": "received", "bytes": size, "elapsed_seconds": round(time.perf_counter() - started, 3)},
+    )
     return digest.hexdigest()
 
 
@@ -239,7 +247,7 @@ async def preview_upload(
         UPLOAD_SLOT.release()
 
 
-@app.post("/api/v1/datasets", response_model=DatasetOut)
+@app.post("/api/v1/datasets", response_model=DatasetOut, status_code=202)
 async def upload_dataset(
     request: Request,
     session: DB,
@@ -257,111 +265,60 @@ async def upload_dataset(
         raise HTTPException(429, "Another file is being processed; retry shortly")
     try:
         settings.data_dir.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(
-            prefix=".upload-", dir=settings.data_dir
-        ) as directory:
-            source, output = (
-                Path(directory) / f"source.{format}",
-                Path(directory) / "result.json",
-            )
+        with tempfile.TemporaryDirectory(prefix=".upload-", dir=settings.data_dir) as directory:
+            source = Path(directory) / f"source.{format}"
+            output = Path(directory) / "result.json"
             source_hash = await receive_upload(request, source)
-            return await run_in_threadpool(
-                _process_upload,
-                session,
-                source,
-                output,
-                format,
-                clean_name,
-                description,
-                values,
-                source_hash,
+            preview = await run_in_threadpool(parse_isolated, source, format, {}, output, True)
+            try:
+                values = column_mapping(preview["columns"], values)
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from None
+            detected_format = preview.get("detected_format", format)
+            checksum = storage_identity(session.info["user_id"], source_hash, values)
+            session.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": int(checksum[:15], 16)})
+            existing = session.scalar(
+                select(Dataset).where(
+                    Dataset.checksum == checksum,
+                    Dataset.owner_id == session.info["user_id"],
+                )
             )
+            if existing:
+                return DatasetOut.model_validate(existing)
+            pending = settings.data_dir / "pending"
+            pending.mkdir(parents=True, exist_ok=True, mode=0o700)
+            pending_target = pending / f"{checksum}.{detected_format}"
+            os.chmod(source, 0o600)
+            os.replace(source, pending_target)
+            logger.info("upload_job_created", extra={"stage": "queued", "dataset_id": checksum, "rows": 0})
+            dataset = Dataset(
+                owner_id=session.info["user_id"],
+                is_shared=False,
+                name=clean_name,
+                description=description.strip() or None,
+                source="Private uploaded retail transactions",
+                version="sha256:" + source_hash[:12],
+                checksum=checksum,
+                basket_count=0,
+                summary={
+                    "upload": {
+                        "source_sha256": source_hash,
+                        "format": detected_format,
+                        "mapping": values,
+                    },
+                    "original_records": 0,
+                    "cleaned_records": 0,
+                    "excluded": {},
+                },
+                processing_status="Processing",
+                processing_stage="Queued",
+                processing_rows=0,
+            )
+            session.add(dataset)
+            session.commit()
+            return DatasetOut.model_validate(dataset)
     finally:
         UPLOAD_SLOT.release()
-
-
-def _process_upload(
-    session, source, output, format, clean_name, description, values, source_hash
-):
-    # All blocking database/file/parser operations stay off the ASGI event loop.
-    published = []
-    try:
-        # Validate before deriving identity; equivalent mappings have the same key.
-        preview = parse_isolated(source, format, {}, output, True)
-        try:
-            values = column_mapping(preview["columns"], values)
-        except ValueError as exc:
-            raise HTTPException(422, str(exc)) from None
-        checksum = storage_identity(session.info["user_id"], source_hash, values)
-        session.execute(
-            text("SELECT pg_advisory_xact_lock(:key)"),
-            {"key": int(checksum[:15], 16)},
-        )
-        existing = session.scalar(
-            select(Dataset).where(
-                Dataset.checksum == checksum,
-                Dataset.owner_id == session.info["user_id"],
-            )
-        )
-        if existing:
-            return DatasetOut.model_validate(existing)
-        # Do not hold a DB transaction/connection during CPU-bound parsing.
-        session.rollback()
-        parsed = parse_isolated(source, format, values, output)
-        stats = parsed["summary"]
-        detected_format = parsed.get("detected_format", preview.get("detected_format", format))
-        stats["upload"] = {
-            "source_sha256": source_hash,
-            "format": detected_format,
-            "mapping": values,
-        }
-        sources = settings.data_dir / "sources"
-        sources.mkdir(exist_ok=True, mode=0o700)
-        basket_target = settings.data_dir / f"{checksum}.json"
-        source_target = sources / f"{checksum}.{detected_format}"
-        for original, target in [
-            (output.with_suffix(".baskets"), basket_target),
-            (source, source_target),
-        ]:
-            os.chmod(original, 0o600)
-            os.replace(original, target)
-            published.append(target)
-        dataset = Dataset(
-            owner_id=session.info["user_id"],
-            is_shared=False,
-            name=clean_name,
-            description=description.strip() or None,
-            source="Private uploaded retail transactions",
-            version="sha256:" + source_hash[:12],
-            checksum=checksum,
-            basket_count=stats["basket_count"],
-            summary=stats,
-            transaction_start=date.fromisoformat(stats["transaction_start"])
-            if stats.get("transaction_start")
-            else None,
-            transaction_end=date.fromisoformat(stats["transaction_end"])
-            if stats.get("transaction_end")
-            else None,
-            processing_status="Ready",
-        )
-        session.add(dataset)
-        session.flush()
-        session.add_all(
-            [
-                Product(
-                    dataset_id=dataset.dataset_id,
-                    product_code=code,
-                    description=label,
-                )
-                for code, label in parsed["products"].items()
-            ]
-        )
-        session.commit()
-        published.clear()
-        return DatasetOut.model_validate(dataset)
-    finally:
-        for target in published:
-            target.unlink(missing_ok=True)
 
 
 @app.patch("/api/v1/datasets/{id}", response_model=DatasetOut)

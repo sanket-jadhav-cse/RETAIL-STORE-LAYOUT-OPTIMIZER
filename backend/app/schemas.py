@@ -48,6 +48,9 @@ class DatasetOut(BaseModel):
     transaction_start: date | None
     transaction_end: date | None
     processing_status: str
+    processing_stage: str | None = None
+    processing_rows: int = 0
+    processing_error: str | None = None
     source: str
     version: str
     basket_count: int
