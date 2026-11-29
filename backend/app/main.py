@@ -17,6 +17,7 @@ from app.auth import Identity, current_user
 from app.config import Session, engine, parse_cors_origins, settings
 from app.models import Adjacency, AssociationRule, Dataset, MiningRun, Product
 from app.schemas import DatasetOut, DatasetUpdate, RunHistory, RunInput, RunName, RunOut
+from app.schema_compat import check_schema
 from app.uploads import UPLOAD_SLOT, column_mapping, parse_isolated, storage_identity
 from app.worker import LOCK_ID, Runner
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
@@ -30,11 +31,18 @@ from starlette.concurrency import run_in_threadpool
 
 runner = Runner()
 logger = logging.getLogger(__name__)
+schema_status = {"compatible": True, "code": "STARTING", "message": "Checking database schema."}
 
 
 @asynccontextmanager
 async def lifespan(app):
-    runner.start()
+    schema_status.update(check_schema(engine))
+    if schema_status["compatible"]:
+        runner.start()
+    else:
+        runner.ready = False
+        runner.state = "schema_incompatible"
+        logger.error("database_schema_incompatible", extra=schema_status)
     yield
     runner.close()
     engine.dispose()
@@ -48,6 +56,31 @@ app.add_middleware(
     allow_methods=["GET", "POST", "PATCH", "OPTIONS"],
     allow_headers=["Content-Type", "Authorization", "Idempotency-Key"],
 )
+
+
+@app.middleware("http")
+async def schema_guard(request: Request, call_next):
+    if (
+        request.url.path.startswith("/api/v1/")
+        and request.url.path != "/api/v1/health"
+        and request.method != "OPTIONS"
+        and not schema_status.get("compatible", False)
+        and not app.dependency_overrides
+    ):
+        return JSONResponse(
+            status_code=503,
+            content={
+                "detail": schema_status["message"],
+                "error_code": schema_status["code"],
+                "message": schema_status["message"],
+                "details": {
+                    "expected_revision": schema_status.get("expected_revision"),
+                    "missing_columns": schema_status.get("missing_columns", []),
+                    "command": "alembic upgrade head",
+                },
+            },
+        )
+    return await call_next(request)
 
 
 @app.exception_handler(SQLAlchemyError)
@@ -149,10 +182,16 @@ def pair_dict(row, labels):
 def health():
     with Session() as session:
         session.execute(text("SELECT 1"))
+    compatible = schema_status.get("compatible", False)
     return {
-        "status": "ok",
+        "status": "ok" if compatible else "degraded",
         "mining_available": runner.ready,
         "scheduler_state": runner.state,
+        "schema_compatible": compatible,
+        "schema_code": schema_status.get("code"),
+        "schema_message": schema_status.get("message"),
+        "schema_expected_revision": schema_status.get("expected_revision"),
+        "schema_missing_columns": schema_status.get("missing_columns", []),
     }
 
 

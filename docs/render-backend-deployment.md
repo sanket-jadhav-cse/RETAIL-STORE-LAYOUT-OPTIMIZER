@@ -66,14 +66,19 @@ Use the service's supported private SSH/file-transfer or backup-restore workflow
 
 The checksum identifies the files; the database need not be recreated or rewritten to point to another absolute data directory. Dataset catalog and historical results may load from PostgreSQL while new mining still fails if its basket file is missing. A successful health check alone does not verify artifact availability.
 
-Do not delete accounts, reset Supabase, reprovision runtime roles or reimport the existing UCI dataset merely to deploy. Migration 006 was previously applied; check the current revision from trusted local tooling:
+Do not delete accounts, reset Supabase, reprovision runtime roles or reimport the existing UCI dataset merely to deploy. Check and apply migrations from a trusted environment using the migration-capable URL, not the restricted Render runtime role:
 
 ```bash
+export DATABASE_URL='postgresql+psycopg://retail_app:...@.../postgres?sslmode=require'
+export MIGRATION_DATABASE_URL='postgresql+psycopg://postgres.<project-ref>:...@aws-...pooler.supabase.com:5432/postgres?sslmode=require'
 cd backend
-../.venv/bin/alembic current
+../.venv/bin/alembic current       # production revision
+../.venv/bin/alembic heads         # repository head; currently 007
+../.venv/bin/alembic upgrade head  # additive migrations only
+../.venv/bin/python scripts/check_schema.py
 ```
 
-If genuinely pending migrations exist in a later revision, apply them deliberately with the trusted local migration environment. Do not add privileged migration credentials to Render's web-service runtime or append automatic role/dataset provisioning to the start command.
+The reported production state was revision `006`; migration `007` adds `processing_stage`, `processing_rows`, and `processing_error` to `retail.datasets`. The application now reports `DATABASE_SCHEMA_MISMATCH` and does not start the scheduler when those columns are absent, preventing a repeated worker exception loop. Restart/redeploy Render after applying the migration so the startup check runs again. Do not put owner credentials in Netlify or browser-visible variables, and do not append privileged migration provisioning to the web start command.
 
 ## 5. Transfer worker ownership before starting Render
 
