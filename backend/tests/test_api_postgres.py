@@ -250,8 +250,11 @@ def test_restart_and_single_worker(store, monkeypatch):
     try:
         with store() as session:
             assert session.get(MiningRun, identifier).status == "Failed"
-        with pytest.raises(RuntimeError):
-            worker.Runner().start()
+        second = worker.Runner()
+        second.start()
+        assert not second.ready
+        assert second.state == "waiting"
+        second.close()
     finally:
         first.close()
     # Regression: returning a pooled connection must not retain a session advisory lock.

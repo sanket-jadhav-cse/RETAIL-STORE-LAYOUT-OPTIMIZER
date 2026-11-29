@@ -149,7 +149,11 @@ def pair_dict(row, labels):
 def health():
     with Session() as session:
         session.execute(text("SELECT 1"))
-    return {"status": "ok", "mining_available": runner.ready}
+    return {
+        "status": "ok",
+        "mining_available": runner.ready,
+        "scheduler_state": runner.state,
+    }
 
 
 @app.get("/api/v1/datasets", response_model=list[DatasetOut])
