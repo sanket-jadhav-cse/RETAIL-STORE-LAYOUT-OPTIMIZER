@@ -28,6 +28,8 @@ export function errorMessage(error) {
   if (error.code === "INVALID_RUN_ID") return error.message;
   const detail = error.response?.data?.detail;
   if (typeof detail === "string") return detail;
+  const message = error.response?.data?.message;
+  if (typeof message === "string") return message;
   if (error.response?.status === 422) return "Check the entered values.";
   return "Unable to reach the service. Please retry.";
 }

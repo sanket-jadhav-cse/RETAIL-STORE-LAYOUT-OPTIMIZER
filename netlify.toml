@@ -1,0 +1,20 @@
+# Build only the React frontend from this full-stack repository.
+[build]
+  base = "."
+  command = "npm --prefix frontend ci --include=dev && npm --prefix frontend run build"
+  publish = "frontend/dist"
+
+[build.environment]
+  NODE_VERSION = "22"
+
+# Workspace routes use hashes; password recovery uses /reset-password.
+[[redirects]]
+  from = "/*"
+  to = "/index.html"
+  status = 200
+
+[[headers]]
+  for = "/*"
+  [headers.values]
+    X-Content-Type-Options = "nosniff"
+    Referrer-Policy = "strict-origin-when-cross-origin"
