@@ -16,7 +16,7 @@ services:
       - key: SUPABASE_PUBLISHABLE_KEY
         sync: false
       - key: CORS_ALLOWED_ORIGINS
-        value: https://retailsstores.netlify.app
+        sync: false
       - key: DATA_DIR
         value: /var/data/retail
       - key: MINING_MEMORY_MB
