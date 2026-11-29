@@ -45,7 +45,7 @@ export default function RunSelector({
     ? new Date(new Date(`${date}T00:00:00Z`).getTime() + 86400000).toISOString()
     : undefined;
   const history = useResource(
-    ["runs", "selector", refresh, retry],
+    ["runs", "selector", refresh, retry, query, status, dataset, date, page],
     "/runs",
     {
       search: query,

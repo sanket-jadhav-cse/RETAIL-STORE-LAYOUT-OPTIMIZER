@@ -16,7 +16,7 @@ cd backend
 ../.venv/bin/alembic upgrade head
 ```
 
-Migration 006 is additive: nullable mining submission identity and a partial unique index. Its migration/RLS preservation test runs transactionally in an isolated schema before application. Existing database was advanced to 006; record fingerprints were checked across a graceful local restart.
+Migration 007 is additive: restart-visible dataset processing stage, row count and failure detail. Apply it before deploying this worker; existing migration 006 remains unchanged.
 
 ## Configuration
 
@@ -43,7 +43,7 @@ Open `http://localhost:5173`. Health is available through `http://localhost:5173
 
 Mount **private persistent `DATA_DIR`** for baskets and retained uploaded sources. Back up database and files together. The default repository path is suitable for local work; a disposable container directory is not a production storage plan.
 
-No Supabase Storage bucket or paid volume was created. Private Supabase Storage is a viable alternative only after reviewing bucket RLS, authorized worker reads, lifecycle/cleanup and cost. Current deployment requires an operator-provided durable volume.
+No Supabase Storage bucket or paid volume was created. Private Supabase Storage is a viable alternative only after reviewing bucket RLS, authorized worker reads, lifecycle/cleanup and cost. Current deployment requires an operator-provided durable volume: PostgreSQL preserves the Processing job, but a source staged only under `/tmp` cannot survive a Render restart. Without persistent disk/object storage, the job is marked Failed on restart and must be uploaded again.
 
 Review abandoned uploads:
 
@@ -53,7 +53,7 @@ Review abandoned uploads:
 
 The command is a dry run. Its explicit `--apply` removes only upload remnants older than 24 hours whose generated checksums are absent from dataset records. It preserves referenced data and ordinary UCI/import artifacts. Do not manually remove files referenced by mining runs. Archive datasets instead of deleting historical dependencies.
 
-Upload defaults and resource limits are documented in README and architecture. Preview validates bounded sample rows; final processing validates the complete bounded input. CSV/XLSX are supported; formulas/macros, encrypted/multi-sheet workbooks and oversized content are rejected. Interrupted uploads can be retried with the same file/mapping without duplicate datasets.
+Upload defaults and resource limits are documented in README and architecture. Preview validates bounded sample rows; final processing validates the complete bounded input. CSV/XLSX are supported; formulas/macros, encrypted/multi-sheet workbooks and oversized content are rejected. Final upload returns HTTP 202 after staging a PostgreSQL-visible Processing dataset; the single scheduler completes it and the frontend polls until Ready or Failed. Runtime memory is capped by `UPLOAD_RUNTIME_MEMORY_MB` and `MINING_RUNTIME_MEMORY_MB` even when legacy caps are higher.
 
 ## New installation only
 

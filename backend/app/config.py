@@ -29,6 +29,7 @@ class Settings(BaseSettings):
     data_dir: Path = Path(__file__).resolve().parents[2] / "data/processed"
     mining_timeout_seconds: int = 300
     mining_memory_mb: int = 2048
+    mining_runtime_memory_mb: int = Field(default=384, ge=256, le=4096)
     database_pool_size: int = Field(default=5, ge=1, le=20)
     database_max_overflow: int = Field(default=0, ge=0, le=5)
     database_pool_timeout: int = Field(default=10, ge=1, le=60)
@@ -41,6 +42,8 @@ class Settings(BaseSettings):
     upload_max_rows: int = Field(default=600000, ge=2, le=1000000)
     upload_timeout_seconds: int = Field(default=120, ge=5, le=300)
     upload_memory_mb: int = Field(default=2048, ge=512, le=4096)
+    upload_runtime_memory_mb: int = Field(default=384, ge=256, le=4096)
+    upload_chunk_rows: int = Field(default=5000, ge=100, le=50000)
 
     @field_validator("supabase_publishable_key")
     @classmethod
@@ -58,6 +61,14 @@ class Settings(BaseSettings):
             if role != "anon":
                 raise ValueError("Only an anon JWT API key is permitted here")
         return value
+
+    @property
+    def effective_mining_memory_mb(self):
+        return min(self.mining_memory_mb, self.mining_runtime_memory_mb)
+
+    @property
+    def effective_upload_memory_mb(self):
+        return min(self.upload_memory_mb, self.upload_runtime_memory_mb)
 
 
 settings = Settings()

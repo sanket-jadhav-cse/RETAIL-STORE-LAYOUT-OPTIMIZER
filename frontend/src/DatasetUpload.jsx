@@ -68,6 +68,30 @@ export default function DatasetUpload({ onReady, onNavigate }) {
           .slice(0, 200),
       );
   }
+  async function waitForProcessing(dataset) {
+    if (!dataset?.dataset_id || dataset.processing_status !== "Processing") return dataset;
+    let transientFailures = 0;
+    for (let attempt = 0; attempt < 240; attempt += 1) {
+      try {
+        const { data } = await api.get(`/datasets/${dataset.dataset_id}/summary`, {
+          timeout: 20000,
+        });
+        transientFailures = 0;
+        if (data.processing_status === "Ready") return data;
+        if (data.processing_status === "Failed") {
+          throw new Error(data.processing_error || "Dataset processing failed. Upload the file again after correcting the source data.");
+        }
+        setStatus(data.processing_stage ? `${data.processing_stage} dataset…` : "Processing dataset…");
+      } catch (pollError) {
+        if (pollError.response && pollError.response.status < 500) throw pollError;
+        transientFailures += 1;
+        if (transientFailures >= 5) throw pollError;
+        setStatus("Reconnecting to processing job…");
+      }
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+    }
+    throw new Error("Dataset processing is taking longer than expected. Check the dataset status and retry if it failed.");
+  }
   async function action(e) {
     e.preventDefault();
     if (inFlight.current || !file) return;
@@ -104,9 +128,11 @@ export default function DatasetUpload({ onReady, onNavigate }) {
             if (event.loaded >= event.total) setStatus("Processing dataset…");
           },
         });
-        setReady(data);
+        setStage(2);
+        const completed = await waitForProcessing(data);
+        setReady(completed);
         setStage(3);
-        onReady(data);
+        onReady(completed);
         await client.invalidateQueries({
           predicate: (q) => q.queryKey[1] === "datasets",
         });
