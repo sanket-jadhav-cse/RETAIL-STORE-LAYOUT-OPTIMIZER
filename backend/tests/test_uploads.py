@@ -100,20 +100,21 @@ def test_real_upload_mine_export_isolation_persistence(client, store, format):
         "mapping": json.dumps(MAPPING),
     }
     response = client.post("/api/v1/datasets", params=params, content=source)
-    assert response.status_code == 200, response.text
+    assert response.status_code == 202, response.text
     d = response.json()
+    assert d["processing_status"] == "Processing"
+    worker.process_upload_job(d["dataset_id"])
+    d = client.get(f"/api/v1/datasets/{d['dataset_id']}/summary").json()
+    assert d["processing_status"] == "Ready"
     dataset_id = d["dataset_id"]
     assert not d["is_shared"]
     assert d["basket_count"] == 100
     assert d["summary"]["original_records"] == 120
     assert d["summary"]["cleaned_records"] == 120
     assert d["summary"]["product_count"] == 3
-    assert (
-        client.post("/api/v1/datasets", params=params, content=source).json()[
-            "dataset_id"
-        ]
-        == dataset_id
-    )
+    duplicate = client.post("/api/v1/datasets", params=params, content=source)
+    assert duplicate.status_code == 202
+    assert duplicate.json()["dataset_id"] == dataset_id
     second = {"Authorization": "Bearer second-account"}
     assert (
         client.get(f"/api/v1/datasets/{dataset_id}/summary", headers=second).status_code
@@ -133,7 +134,7 @@ def test_real_upload_mine_export_isolation_persistence(client, store, format):
     second_copy = client.post(
         "/api/v1/datasets", params=params, content=source, headers=second
     )
-    assert second_copy.status_code == 200
+    assert second_copy.status_code == 202
     assert second_copy.json()["dataset_id"] != dataset_id
     assert (
         client.get(
@@ -274,8 +275,14 @@ def test_formula_corrupt_and_empty_cleaned(client, tmp_path):
         },
         content=source,
     )
-    assert response.status_code == 422
-    assert "two valid" in response.json()["detail"]
+    assert response.status_code == 202
+    worker.process_upload_job(response.json()["dataset_id"])
+    failed = client.get(
+        f"/api/v1/datasets/{response.json()['dataset_id']}/summary"
+    )
+    assert failed.status_code == 200
+    assert failed.json()["processing_status"] == "Failed"
+    assert "two valid" in failed.json()["processing_error"]
     assert not list(settings.data_dir.glob(".upload-*"))
 
 

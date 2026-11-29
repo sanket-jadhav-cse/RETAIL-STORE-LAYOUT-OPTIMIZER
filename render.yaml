@@ -19,8 +19,13 @@ services:
         sync: false
       - key: DATA_DIR
         value: /var/data/retail
+      # Attach a persistent disk at /var/data before enabling uploads.
       - key: MINING_MEMORY_MB
         value: 2048
+      - key: MINING_RUNTIME_MEMORY_MB
+        value: 384
+      - key: UPLOAD_RUNTIME_MEMORY_MB
+        value: 384
       - key: OPENBLAS_NUM_THREADS
         value: '1'
 # No paid plan/disk is provisioned. Attach persistent storage and choose sufficient

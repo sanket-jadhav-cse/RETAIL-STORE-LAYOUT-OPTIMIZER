@@ -30,6 +30,7 @@ export function errorMessage(error) {
   if (typeof detail === "string") return detail;
   const message = error.response?.data?.message;
   if (typeof message === "string") return message;
+  if (error.message && !error.response) return error.message;
   if (error.response?.status === 422) return "Check the entered values.";
   return "Unable to reach the service. Please retry.";
 }

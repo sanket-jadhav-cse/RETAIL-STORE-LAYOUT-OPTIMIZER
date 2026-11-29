@@ -8,10 +8,14 @@ import csv
 import hashlib
 import io
 import json
+import logging
+import math
 import os
+import sqlite3
 import subprocess
 import sys
 import threading
+import time
 import zipfile
 import codecs
 from pathlib import Path, PurePosixPath
@@ -47,6 +51,7 @@ ALIASES = {
 UPLOAD_SLOT = threading.BoundedSemaphore(1)
 MAX_COLUMNS = 40
 MAX_CELL = 8192
+logger = logging.getLogger(__name__)
 
 
 def normalize(value):
@@ -223,6 +228,152 @@ def file_rows(path, extension):
             workbook.close()
 
 
+def _parse_date(value):
+    if not value:
+        return None
+    from datetime import datetime
+
+    value = str(value).strip()
+    for pattern in ("%m/%d/%Y %H:%M", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(value, pattern).date()
+        except ValueError:
+            continue
+    return None
+
+
+def _stream_process(rows, headers, mapping, output, source_hash=None):
+    """Aggregate line items on disk, retaining only products and final baskets."""
+    from app.mining.preprocessing import identifier
+
+    started = time.perf_counter()
+    indexes = {field: headers.index(column) for field, column in mapping.items()}
+    work = output.with_suffix(".work.sqlite")
+    excluded = {
+        "missing_invoice": 0,
+        "missing_product": 0,
+        "cancelled": 0,
+        "invalid_quantity": 0,
+        "exact_duplicates": 0,
+    }
+    original = 0
+    date_values = []
+    try:
+        with sqlite3.connect(work) as db:
+            db.execute(
+                "CREATE TABLE lines (line_key TEXT PRIMARY KEY, invoice TEXT NOT NULL, product TEXT NOT NULL, description TEXT NOT NULL)"
+            )
+            for row in rows:
+                if not any(v is not None and str(v).strip() for v in row):
+                    continue
+                if len(row) != len(headers):
+                    raise ValueError("A row has a different number of columns than the header")
+                if any(len(str(v)) > MAX_CELL for v in row if v is not None):
+                    raise ValueError("A cell exceeds the 8192-character limit")
+                original += 1
+                invoice = identifier(row[indexes["InvoiceNo"]])
+                product = identifier(row[indexes["StockCode"]])
+                quantity_raw = row[indexes["Quantity"]]
+                try:
+                    quantity = float(str(quantity_raw).strip())
+                except (TypeError, ValueError):
+                    quantity = math.nan
+                if not invoice:
+                    excluded["missing_invoice"] += 1
+                    continue
+                if not product:
+                    excluded["missing_product"] += 1
+                    continue
+                if invoice.startswith("C"):
+                    excluded["cancelled"] += 1
+                    continue
+                if not math.isfinite(quantity) or quantity <= 0:
+                    excluded["invalid_quantity"] += 1
+                    continue
+                description = ""
+                if "Description" in indexes and row[indexes["Description"]] is not None:
+                    description = str(row[indexes["Description"]]).strip()
+                line_key = hashlib.sha256(
+                    json.dumps(row, default=str, ensure_ascii=False).encode("utf-8")
+                ).hexdigest()
+                inserted = db.execute(
+                    "INSERT OR IGNORE INTO lines(line_key, invoice, product, description) VALUES (?, ?, ?, ?)",
+                    (line_key, invoice, product, description),
+                ).rowcount
+                if not inserted:
+                    excluded["exact_duplicates"] += 1
+                    continue
+                if "InvoiceDate" in indexes:
+                    parsed_date = _parse_date(row[indexes["InvoiceDate"]])
+                    if parsed_date:
+                        date_values.append(parsed_date)
+                if original % settings.upload_chunk_rows == 0:
+                    db.commit()
+                    logger.info(
+                        "upload_chunk_processed",
+                        extra={"stage": "preprocess", "rows": original, "elapsed_seconds": round(time.perf_counter() - started, 3)},
+                    )
+            db.commit()
+            cleaned = db.execute("SELECT COUNT(*) FROM lines").fetchone()[0]
+            basket_count = db.execute("SELECT COUNT(DISTINCT invoice) FROM lines").fetchone()[0]
+            product_count = db.execute("SELECT COUNT(DISTINCT product) FROM lines").fetchone()[0]
+            if basket_count < 2:
+                raise ValueError("At least two valid transaction baskets are required")
+            if product_count > 10000 or basket_count > 100000:
+                raise ValueError("Use at most 100,000 baskets and 10,000 products per upload")
+            products = {}
+            for product, description, count in db.execute(
+                "SELECT product, description, COUNT(*) FROM lines WHERE description <> '' GROUP BY product, description ORDER BY product, COUNT(*) DESC, description"
+            ):
+                products.setdefault(product, description)
+            for (product,) in db.execute("SELECT DISTINCT product FROM lines"):
+                products.setdefault(product, product)
+            with output.with_suffix(".baskets").open("w", encoding="utf-8") as baskets_file:
+                baskets_file.write("[")
+                first_basket = True
+                current_invoice = None
+                basket = []
+                for invoice, product in db.execute(
+                    "SELECT invoice, product FROM lines GROUP BY invoice, product ORDER BY invoice, product"
+                ):
+                    if current_invoice is not None and invoice != current_invoice:
+                        if not first_basket:
+                            baskets_file.write(",")
+                        json.dump(basket, baskets_file)
+                        first_basket = False
+                        basket = []
+                    current_invoice = invoice
+                    basket.append(product)
+                if basket:
+                    if not first_basket:
+                        baskets_file.write(",")
+                    json.dump(basket, baskets_file)
+                baskets_file.write("]")
+            summary = {
+                "original_records": original,
+                "cleaned_records": cleaned,
+                "valid_records": cleaned,
+                "rejected_records": original - cleaned,
+                "missing_value_count": excluded["missing_invoice"] + excluded["missing_product"],
+                "excluded": excluded,
+                "basket_count": basket_count,
+                "product_count": product_count,
+                "repeated_product_lines": cleaned - db.execute("SELECT COUNT(*) FROM (SELECT invoice, product FROM lines GROUP BY invoice, product)").fetchone()[0],
+                "policy": "Streaming line-item aggregation; positive quantities retained; cancellation-prefixed invoices excluded; exact duplicate lines excluded.",
+            }
+            if date_values:
+                summary["transaction_start"] = min(date_values).isoformat()
+                summary["transaction_end"] = max(date_values).isoformat()
+            else:
+                summary["transaction_start"] = None
+                summary["transaction_end"] = None
+            logger.info("upload_baskets_completed", extra={"stage": "basket_generation", "rows": cleaned, "baskets": basket_count})
+            return products, summary
+    finally:
+        rows.close()
+        work.unlink(missing_ok=True)
+
+
 def parse_file(path, extension, mapping, output, preview=False):
     rows = file_rows(path, extension)
     detected_format, _ = detect_file(path)
@@ -262,8 +413,10 @@ def parse_file(path, extension, mapping, output, preview=False):
             row_count += 1
             if row_count > limit:
                 raise ValueError(f"File exceeds the {limit:,}-row processing limit")
-            if not preview or len(records) < 8:
+            if len(records) < 8:
                 records.append(row)
+            if len(records) == 8:
+                break
         if not records:
             raise ValueError("The file contains headers but no transaction rows")
         if preview:
@@ -277,34 +430,14 @@ def parse_file(path, extension, mapping, output, preview=False):
                 detected_format=detected_format,
             )
         else:
-            import pandas as pd
-            from app.mining.preprocessing import preprocess
-
             mapping = column_mapping(headers, mapping)
-            frame = pd.DataFrame(records, columns=headers)
-            for field in ("InvoiceNo", "StockCode", "Quantity"):
-                if field == "Quantity":
-                    values = pd.to_numeric(frame[mapping[field]], errors="coerce")
-                    if values.notna().sum() == 0:
-                        raise ValueError("Quantity contains no valid numeric values")
-            frame = frame[list(mapping.values())].rename(
-                columns={v: k for k, v in mapping.items()}
+            process_rows = file_rows(path, extension)
+            next(process_rows, None)
+            products, summary = _stream_process(
+                process_rows, headers, mapping, output
             )
-            baskets, products, summary = preprocess(frame)
-            if len(baskets) < 2:
-                raise ValueError("At least two valid transaction baskets are required")
-            if len(baskets) > 100000 or len(products) > 10000:
-                raise ValueError(
-                    "Use at most 100,000 baskets and 10,000 products per upload"
-                )
-            if any(
-                len(code) > 200 or len(label) > 1000 for code, label in products.items()
-            ):
-                raise ValueError(
-                    "Product identifiers must fit 200 characters and descriptions 1000 characters"
-                )
-            with output.with_suffix(".baskets").open("w") as stream:
-                json.dump(baskets, stream)
+            if any(len(code) > 200 or len(label) > 1000 for code, label in products.items()):
+                raise ValueError("Product identifiers must fit 200 characters and descriptions 1000 characters")
             result = dict(products=products, summary=summary)
             result["detected_format"] = detected_format
         output.write_text(json.dumps(result, default=str))
@@ -352,7 +485,7 @@ def storage_identity(owner, source_hash, mapping):
 if __name__ == "__main__":
     import resource
 
-    resource.setrlimit(resource.RLIMIT_AS, (settings.upload_memory_mb * 1024**2,) * 2)
+    resource.setrlimit(resource.RLIMIT_AS, (settings.effective_upload_memory_mb * 1024**2,) * 2)
     source, extension, raw_mapping, target, mode = sys.argv[1:]
     try:
         parse_file(
