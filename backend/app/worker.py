@@ -82,9 +82,33 @@ class Runner:
             self.ready = True
             self.thread = threading.Thread(target=self.loop, daemon=True)
             self.thread.start()
+        except RuntimeError as exc:
+            if str(exc) != "Only one application worker is supported":
+                self.close()
+                raise
+            # A rolling deployment can leave the previous instance holding the
+            # advisory lock. Keep the API available while waiting for it to go.
+            self.release_connection()
+            self.thread = threading.Thread(target=self.wait_for_lock, daemon=True)
+            self.thread.start()
         except BaseException:
             self.close()
             raise
+
+    def wait_for_lock(self):
+        delay = 1
+        while not self.stop_event.wait(delay):
+            try:
+                self.acquire_lock()
+                if self.stop_event.is_set():
+                    self.release_connection()
+                    return
+                self.ready = True
+                self.loop()
+                return
+            except Exception:
+                self.release_connection()
+                delay = min(delay * 2, settings.scheduler_reconnect_max_seconds)
 
     def acquire_lock(self):
         self.connection = engine.connect()
