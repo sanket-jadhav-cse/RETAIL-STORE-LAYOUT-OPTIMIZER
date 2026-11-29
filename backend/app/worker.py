@@ -156,14 +156,17 @@ class Runner:
         self.connection = None
         self.thread = None
         self.ready = False
+        self.state = "stopped"
 
     def start(self):
         if self.ready or (self.thread and self.thread.is_alive()):
             raise RuntimeError("Mining scheduler already running")
         self.stop_event.clear()
+        self.state = "starting"
         try:
             self.acquire_lock()
             self.ready = True
+            self.state = "ready"
             self.thread = threading.Thread(target=self.loop, daemon=True)
             self.thread.start()
         except RuntimeError as exc:
@@ -171,9 +174,14 @@ class Runner:
                 self.close()
                 raise
             self.release_connection()
-            # A second scheduler must fail startup rather than serve API traffic
-            # without ownership of the durable processing lock.
-            raise
+            self.ready = False
+            self.state = "waiting"
+            logger.warning(
+                "scheduler_lock_contended; API will remain available while ownership is retried",
+                extra={"stage": "scheduler_lock", "state": self.state},
+            )
+            self.thread = threading.Thread(target=self.wait_for_lock, daemon=True)
+            self.thread.start()
         except BaseException:
             self.close()
             raise
@@ -187,10 +195,18 @@ class Runner:
                     self.release_connection()
                     return
                 self.ready = True
+                self.state = "ready"
+                logger.info("scheduler_lock_acquired_after_retry", extra={"stage": "scheduler_lock", "state": self.state})
                 self.loop()
                 return
             except Exception:
                 self.release_connection()
+                self.ready = False
+                self.state = "waiting"
+                logger.info(
+                    "scheduler_lock_retry_scheduled",
+                    extra={"stage": "scheduler_lock", "state": self.state, "retry_delay_seconds": delay},
+                )
                 delay = min(delay * 2, settings.scheduler_reconnect_max_seconds)
 
     def acquire_lock(self):
@@ -216,6 +232,7 @@ class Runner:
 
     def reconnect(self):
         self.ready = False
+        self.state = "waiting"
         self.release_connection()
         delay = 1
         while not self.stop_event.wait(delay):
@@ -225,9 +242,11 @@ class Runner:
                     self.release_connection()
                     return
                 self.ready = True
+                self.state = "ready"
                 return
             except Exception:
                 self.release_connection()
+                self.state = "waiting"
                 delay = min(delay * 2, settings.scheduler_reconnect_max_seconds)
 
     def ensure_lock(self):
@@ -298,6 +317,7 @@ class Runner:
             except Exception:
                 logger.exception("scheduler_iteration_failed", extra={"stage": "scheduler", "peak_rss_mb": _rss_mb()})
                 self.ready = False
+                self.state = "waiting"
                 failed = True
             finally:
                 if child is not None:
@@ -355,10 +375,12 @@ class Runner:
 
     def close(self):
         self.ready = False
+        self.state = "stopping"
         self.stop_event.set()
         if self.thread and self.thread.is_alive():
             self.thread.join(timeout=35)
         self.release_connection()
+        self.state = "stopped"
 
     def release_connection(self):
         connection = self.connection
