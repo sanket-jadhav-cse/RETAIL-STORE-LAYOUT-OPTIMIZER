@@ -27,9 +27,14 @@ class Settings(BaseSettings):
     mining_runs_per_hour: int = 6
     migration_database_url: str = ""
     data_dir: Path = Path(__file__).resolve().parents[2] / "data/processed"
+    storage_backend: str = "local"
+    storage_dir: Path | None = None
+    supabase_storage_bucket: str = "retail-private"
+    supabase_storage_service_key: str = ""
     mining_timeout_seconds: int = 300
     mining_memory_mb: int = 2048
     mining_runtime_memory_mb: int = Field(default=384, ge=256, le=4096)
+    service_memory_mb: int = Field(default=0, ge=0, le=65536)
     database_pool_size: int = Field(default=5, ge=1, le=20)
     database_max_overflow: int = Field(default=0, ge=0, le=5)
     database_pool_timeout: int = Field(default=10, ge=1, le=60)
@@ -62,6 +67,13 @@ class Settings(BaseSettings):
                 raise ValueError("Only an anon JWT API key is permitted here")
         return value
 
+    @field_validator("storage_backend")
+    @classmethod
+    def valid_storage_backend(cls, value):
+        if value not in {"local", "supabase"}:
+            raise ValueError("STORAGE_BACKEND must be local or supabase")
+        return value
+
     @property
     def effective_mining_memory_mb(self):
         return min(self.mining_memory_mb, self.mining_runtime_memory_mb)
@@ -69,6 +81,10 @@ class Settings(BaseSettings):
     @property
     def effective_upload_memory_mb(self):
         return min(self.upload_memory_mb, self.upload_runtime_memory_mb)
+
+    @property
+    def effective_upload_max_bytes(self):
+        return min(self.upload_max_bytes, 50_000_000) if self.storage_backend == "supabase" else self.upload_max_bytes
 
 
 settings = Settings()
@@ -79,6 +95,14 @@ if (
     and url.query.get("sslmode") not in ("require", "verify-full")
 ):
     raise ValueError("Supabase connections require SSL")
+
+
+def validate_scheduler_connection_mode(connection_url):
+    if connection_url.host and connection_url.host.endswith(".pooler.supabase.com") and connection_url.port == 6543:
+        raise ValueError("The scheduler requires the Supabase Session pooler on port 5432, not Transaction mode on 6543")
+
+
+validate_scheduler_connection_mode(url)
 engine = create_engine(
     url,
     pool_pre_ping=True,

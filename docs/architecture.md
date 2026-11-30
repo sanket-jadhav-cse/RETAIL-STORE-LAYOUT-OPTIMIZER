@@ -1,3 +1,5 @@
+> Current private source and basket storage, claim leases, and worker limits are described in [production-stabilization.md](production-stabilization.md). The file-path contract below is historical.
+
 # RetailAtlas architecture
 
 The existing JavaScript/React and FastAPI modular monolith is retained. PostgreSQL/Supabase replaces the PRD's SQLite proposal. Python computes mining metrics; the browser formats persisted evidence and draws conceptual relationships.

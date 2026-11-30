@@ -3,15 +3,10 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+from app.identifiers import identifier
 from mlxtend.preprocessing import TransactionEncoder
 
 REQUIRED = {"invoiceno", "stockcode", "quantity"}
-
-
-def identifier(value):
-    if pd.isna(value):
-        return ""
-    return re.sub(r"^(\d+)\.0$", r"\1", str(value).strip()).upper()
 
 
 def load(path: Path):
@@ -82,12 +77,5 @@ def encode(baskets):
     if not baskets or not any(baskets):
         return pd.DataFrame()
     encoder = TransactionEncoder()
-    matrix = encoder.fit(baskets).transform(baskets, sparse=True).tocsc()
-    return pd.DataFrame(
-        {
-            code: pd.arrays.SparseArray(
-                matrix[:, i].toarray().ravel(), fill_value=False
-            )
-            for i, code in enumerate(encoder.columns_)
-        }
-    )
+    matrix = encoder.fit(baskets).transform(baskets, sparse=True)
+    return pd.DataFrame.sparse.from_spmatrix(matrix, columns=encoder.columns_)

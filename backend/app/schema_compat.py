@@ -3,12 +3,15 @@
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 
-EXPECTED_REVISION = "007"
+EXPECTED_REVISION = "008"
 REQUIRED_DATASET_COLUMNS = {
     "processing_status",
     "processing_stage",
     "processing_rows",
     "processing_error",
+    "processing_claim_token",
+    "processing_lease_until",
+    "processing_attempts",
 }
 
 

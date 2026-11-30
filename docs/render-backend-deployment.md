@@ -1,5 +1,7 @@
 # RetailAtlas backend deployment on Render
 
+**Storage update:** The deployment and storage instructions in [production-stabilization.md](production-stabilization.md) supersede the older disk-only guidance below. New uploads use private Supabase Storage with `/tmp/retail` as scratch space on Render Free. Do not use `/var/data/retail` without an attached persistent disk.
+
 The frontend is available at the owner-provided address `https://retailsstores.netlify.app`. Its hash route `/#datasets/upload` is browser navigation, not part of the origin sent to FastAPI. Configure the backend through environment variables; no production frontend/API host is embedded in application source.
 
 ## 1. Complete the Render form
@@ -73,12 +75,12 @@ export DATABASE_URL='postgresql+psycopg://retail_app:...@.../postgres?sslmode=re
 export MIGRATION_DATABASE_URL='postgresql+psycopg://postgres.<project-ref>:...@aws-...pooler.supabase.com:5432/postgres?sslmode=require'
 cd backend
 ../.venv/bin/alembic current       # production revision
-../.venv/bin/alembic heads         # repository head; currently 007
+../.venv/bin/alembic heads         # repository head; currently 008
 ../.venv/bin/alembic upgrade head  # additive migrations only
 ../.venv/bin/python scripts/check_schema.py
 ```
 
-The reported production state was revision `006`; migration `007` adds `processing_stage`, `processing_rows`, and `processing_error` to `retail.datasets`. The application now reports `DATABASE_SCHEMA_MISMATCH` and does not start the scheduler when those columns are absent, preventing a repeated worker exception loop. Restart/redeploy Render after applying the migration so the startup check runs again. Do not put owner credentials in Netlify or browser-visible variables, and do not append privileged migration provisioning to the web start command.
+The previously reported production state was revision `006`; migration `007` adds `processing_stage`, `processing_rows`, and `processing_error`. Migration `008` adds fenced upload claims and leases. The application reports `DATABASE_SCHEMA_MISMATCH` and does not start the scheduler when required columns are absent. Apply both pending migrations before deploying the new code. Do not put owner credentials in Netlify or browser-visible variables, and do not append privileged migration provisioning to the web start command.
 
 ## 5. Transfer worker ownership before starting Render
 

@@ -1,5 +1,7 @@
 # RetailAtlas frontend deployment on Netlify
 
+For the current private-storage backend and verification sequence, see [production-stabilization.md](production-stabilization.md). The Netlify build and public frontend variable names below remain valid.
+
 The frontend is a React/JavaScript Vite application in `frontend/`. The repository root also contains the FastAPI backend, so automatic framework detection may miss the frontend. Use **Configure manually** with the settings below, or publish the root [netlify.toml](../netlify.toml) through your normal Git review process.
 
 The owner is deploying the frontend first and the backend later. Netlify serves the built frontend; this configuration does not deploy FastAPI, the mining worker, PostgreSQL or private dataset files. The owner subsequently provided `https://retailsstores.netlify.app` as the frontend address. A read-only check returned HTTP 200 with the RetailAtlas page title. No public deployment or Netlify account change was performed by this agent while preparing this guide.

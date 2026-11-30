@@ -1,7 +1,8 @@
 import HelpTip from "./HelpTip";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { api, errorMessage } from "./api";
+import { useAuth } from "./auth";
 import { useResource } from "./queries";
 import Icon from "./Icon";
 import { Notice, QueryError } from "./ui";
@@ -15,6 +16,8 @@ const fields = [
   "Country",
 ];
 export default function DatasetUpload({ onReady, onNavigate }) {
+  const ownerId = useAuth()?.user?.id;
+  const jobKey = ownerId ? `retailUpload:${ownerId}` : null;
   const configuration = useResource(["upload-config"], "/upload-config");
   const [name, setName] = useState(""),
     [description, setDescription] = useState(""),
@@ -27,20 +30,58 @@ export default function DatasetUpload({ onReady, onNavigate }) {
     [progress, setProgress] = useState(null),
     [error, setError] = useState(""),
     [ready, setReady] = useState(null),
+    [excludeC, setExcludeC] = useState(true),
     [dragging, setDragging] = useState(false);
   const input = useRef(null),
     inFlight = useRef(false),
+    pollAbort = useRef(null),
     client = useQueryClient();
   const max = configuration.data?.max_bytes;
   const mappedValues = Object.values(mapping).filter(Boolean);
   const mappingValid =
     fields.slice(0, 3).every((field) => mapping[field]) &&
     new Set(mappedValues).size === mappedValues.length;
+  useEffect(() => {
+    if (!jobKey || inFlight.current) return;
+    let saved;
+    try { saved = localStorage.getItem(jobKey); } catch { return; }
+    if (!saved) return;
+    let active = true;
+    const controller = new AbortController();
+    pollAbort.current = controller;
+    inFlight.current = true;
+    setBusy(true);
+    setStage(2);
+    setStatus("Checking saved processing job…");
+    waitForProcessing({ dataset_id: saved, processing_status: "Processing" }, controller.signal)
+      .then(async (completed) => {
+        if (!active) return;
+        setReady(completed);
+        setStage(3);
+        onReady(completed);
+        try { localStorage.removeItem(jobKey); } catch { /* optional */ }
+        await client.invalidateQueries({ predicate: (q) => q.queryKey[1] === "datasets" });
+      })
+      .catch((failure) => {
+        if (!active) return;
+        setError(errorMessage(failure));
+        if (failure.code === "DATASET_PROCESSING_FAILED") {
+          try { localStorage.removeItem(jobKey); } catch { /* optional */ }
+        }
+      })
+      .finally(() => {
+        if (pollAbort.current === controller) pollAbort.current = null;
+        if (active) { setBusy(false); setStatus(""); inFlight.current = false; }
+      });
+    return () => { active = false; controller.abort(); inFlight.current = false; };
+  }, [jobKey]);
+  useEffect(() => () => pollAbort.current?.abort(), []);
   function choose(next) {
     if (busy || !next) return;
     setError("");
     setPreview(null);
     setMapping({});
+    setExcludeC(true);
     setReady(null);
     setStage(0);
     setProgress(null);
@@ -68,7 +109,7 @@ export default function DatasetUpload({ onReady, onNavigate }) {
           .slice(0, 200),
       );
   }
-  async function waitForProcessing(dataset) {
+  async function waitForProcessing(dataset, signal) {
     const initialStatus = String(dataset?.processing_status || "").toLowerCase();
     if (!dataset?.dataset_id || initialStatus === "ready") return dataset;
     if (initialStatus === "failed") {
@@ -82,9 +123,11 @@ export default function DatasetUpload({ onReady, onNavigate }) {
     if (initialStatus !== "processing" && initialStatus !== "queued") return dataset;
     let transientFailures = 0;
     for (let attempt = 0; attempt < 240; attempt += 1) {
+      if (signal?.aborted) return null;
       try {
         const { data } = await api.get(`/datasets/${dataset.dataset_id}/summary`, {
           timeout: 20000,
+          signal,
         });
         transientFailures = 0;
         const processingStatus = String(data.processing_status || "").toLowerCase();
@@ -99,15 +142,19 @@ export default function DatasetUpload({ onReady, onNavigate }) {
           // recovery path and stop polling immediately.
           throw terminal;
         }
-        setStatus(data.processing_stage ? `${data.processing_stage} dataset…` : "Processing dataset…");
+        const rows = Number.isFinite(data.processing_rows) && data.processing_rows > 0
+          ? ` · ${data.processing_rows.toLocaleString()} rows`
+          : "";
+        setStatus(data.processing_stage ? `${data.processing_stage} dataset${rows}…` : `Processing dataset${rows}…`);
       } catch (pollError) {
+        if (signal?.aborted) return null;
         if (pollError.code === "DATASET_PROCESSING_FAILED") throw pollError;
         if (pollError.response && pollError.response.status < 500) throw pollError;
         transientFailures += 1;
         if (transientFailures >= 5) throw pollError;
         setStatus("Reconnecting to processing job…");
       }
-      await new Promise((resolve) => setTimeout(resolve, 1500));
+      await new Promise((resolve) => setTimeout(resolve, Math.min(1500 * 2 ** transientFailures, 12000)));
     }
     throw new Error("Dataset processing is taking longer than expected. Check the dataset status and retry if it failed.");
   }
@@ -138,6 +185,7 @@ export default function DatasetUpload({ onReady, onNavigate }) {
             name: name.trim(),
             description,
             mapping: JSON.stringify(mapping),
+            exclude_c_prefixed_transactions: excludeC,
           },
           headers: { "Content-Type": "application/octet-stream" },
           timeout: 150000,
@@ -148,7 +196,17 @@ export default function DatasetUpload({ onReady, onNavigate }) {
           },
         });
         setStage(2);
-        const completed = await waitForProcessing(data);
+        if (jobKey) {
+          try { localStorage.setItem(jobKey, data.dataset_id); } catch { /* optional */ }
+        }
+        const controller = new AbortController();
+        pollAbort.current = controller;
+        const completed = await waitForProcessing(data, controller.signal);
+        if (pollAbort.current === controller) pollAbort.current = null;
+        if (!completed) return;
+        if (jobKey) {
+          try { localStorage.removeItem(jobKey); } catch { /* optional */ }
+        }
         setReady(completed);
         setStage(3);
         onReady(completed);
@@ -157,6 +215,9 @@ export default function DatasetUpload({ onReady, onNavigate }) {
         });
       }
     } catch (e) {
+      if (e.code === "DATASET_PROCESSING_FAILED" && jobKey) {
+        try { localStorage.removeItem(jobKey); } catch { /* optional */ }
+      }
       setError(errorMessage(e));
     } finally {
       setBusy(false);
@@ -250,7 +311,12 @@ export default function DatasetUpload({ onReady, onNavigate }) {
                   rows={2}
                 />
               </label>
-              {stage === 0 ? (
+              {stage === 2 && !preview ? (
+                <div className="mapping-stage">
+                  <h2>Processing saved dataset</h2>
+                  <p className="muted">The upload was accepted before this page was refreshed. Its current stage is shown below.</p>
+                </div>
+              ) : stage === 0 ? (
                 <>
                   <div
                     className="file-dropzone"
@@ -372,6 +438,15 @@ export default function DatasetUpload({ onReady, onNavigate }) {
                       ? "Mapping is valid. All required fields are ready."
                       : "Select each required source column exactly once."}
                   </div>
+                  <label>
+                    <input
+                      type="checkbox"
+                      checked={excludeC}
+                      disabled={busy}
+                      onChange={(event) => setExcludeC(event.target.checked)}
+                    />
+                    Treat transaction IDs beginning with C as cancellations
+                  </label>
                   <div
                     className="table-scroll"
                     tabIndex="0"
@@ -425,6 +500,7 @@ export default function DatasetUpload({ onReady, onNavigate }) {
                       setStage(0);
                       setPreview(null);
                       setMapping({});
+                      setExcludeC(true);
                       setReady(null);
                       setError("");
                       setStatus("");
@@ -440,7 +516,7 @@ export default function DatasetUpload({ onReady, onNavigate }) {
                 <button
                   type="submit"
                   className="button primary"
-                  disabled={busy || !file || !max || (stage === 1 && !mappingValid)}
+                  disabled={busy || !file || !max || (stage === 1 && !mappingValid) || (stage === 2 && !preview)}
                 >
                   {busy ? (
                     <>
@@ -449,6 +525,8 @@ export default function DatasetUpload({ onReady, onNavigate }) {
                     </>
                   ) : stage === 0 ? (
                     "Validate & Continue"
+                  ) : stage === 2 && !preview ? (
+                    "Processing saved job"
                   ) : (
                     "Upload & Process"
                   )}

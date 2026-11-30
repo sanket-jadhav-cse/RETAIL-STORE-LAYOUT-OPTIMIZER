@@ -1,5 +1,6 @@
 import pytest
 from app import worker
+from app.config import settings
 from sqlalchemy.exc import PendingRollbackError, SQLAlchemyError
 
 
@@ -78,3 +79,22 @@ def test_database_failure_reason_does_not_expose_sql_or_connection_details():
     reason = worker.safe_failure_reason(SQLAlchemyError("password=secret host=db.example"), "persisting")
     assert reason == "SQLAlchemyError during persisting: Database persistence failed; verify the schema and retry the upload"
     assert "secret" not in reason
+
+
+def test_mining_import_is_not_blocked_by_virtual_address_cap(monkeypatch):
+    called = []
+    monkeypatch.setattr(worker, "run_job", lambda run_id: called.append(run_id))
+    monkeypatch.setattr(worker.resource, "setrlimit", lambda *args: pytest.fail("Mining must use RSS watchdog"))
+    worker.execute("fixture-run")
+    assert called == ["fixture-run"]
+
+
+def test_worker_and_combined_memory_limits(monkeypatch):
+    child = type("Child", (), {"pid": 123})()
+    monkeypatch.setattr(settings, "service_memory_mb", 460)
+    monkeypatch.setattr(worker, "_current_rss_mb", lambda pid: 385)
+    monkeypatch.setattr(worker, "_service_memory_mb", lambda: 450)
+    assert "Worker RSS" in worker._memory_violation(child, 384)
+    monkeypatch.setattr(worker, "_current_rss_mb", lambda pid: 200)
+    monkeypatch.setattr(worker, "_service_memory_mb", lambda: 461)
+    assert "Service memory" in worker._memory_violation(child, 384)
