@@ -47,7 +47,7 @@ Actual Chromium captures of the implemented UI. Gallery uses verified public UCI
 
 React 19, JavaScript, Vite, Tailwind, Radix UI, TanStack Query and modular D3 force layout; FastAPI, Pydantic, SQLAlchemy, Alembic, Supabase PostgreSQL/Auth, pandas, NumPy and mlxtend.
 
-The API enforces ownership. A single scheduler and bounded child process execute FP-Growth; PostgreSQL persists results. Private source files and basket artifacts require persistent `DATA_DIR` storage. [Architecture](docs/architecture.md) · [Deployment](docs/deployment.md) · [Netlify frontend setup](docs/netlify-frontend-deployment.md) · [Render backend setup](docs/render-backend-deployment.md) · [Verification report](docs/improvement-report.md).
+The API enforces ownership. A single scheduler and bounded child process execute FP-Growth; PostgreSQL persists results. Private source files and basket artifacts use Supabase Storage on Render Free or a local/persistent filesystem in development. `DATA_DIR` holds temporary processing files. [Architecture](docs/architecture.md) · [Production stabilization and verification](docs/production-stabilization.md) · [Netlify frontend setup](docs/netlify-frontend-deployment.md) · [Render backend setup](docs/render-backend-deployment.md).
 
 ## Local setup
 

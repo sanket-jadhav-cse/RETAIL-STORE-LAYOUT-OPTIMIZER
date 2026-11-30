@@ -7,7 +7,7 @@ import pytest
 from app import worker
 from app.config import settings
 from app.mining.preprocessing import preprocess
-from app.uploads import column_mapping, parse_file, suggest_mapping
+from app.uploads import column_mapping, parse_file, storage_identity, suggest_mapping
 
 pytest_plugins = ["test_api_postgres"]
 
@@ -82,6 +82,88 @@ def test_zip_named_csv_and_cp1252_csv(tmp_path):
     cp = tmp_path / "legacy.csv"
     cp.write_bytes("InvoiceNo,StockCode,Description,Quantity\n1,A,Caf\xe9,1\n".encode("cp1252"))
     assert parse_file(cp, "csv", {}, tmp_path / "cp-output", preview=True)["sample"][0][2] == "Café"
+
+
+@pytest.mark.parametrize("delimiter", [";", "\t"])
+def test_delimited_bom_quoted_values_and_cross_chunk_baskets(tmp_path, monkeypatch, delimiter):
+    source = tmp_path / "transactions.csv"
+    source.write_text(
+        "\ufeffInvoiceNo" + delimiter + "StockCode" + delimiter + "Quantity" + delimiter + "Description\n"
+        + delimiter.join(["0001", "001", "1", f'"Apples{delimiter} red"']) + "\n"
+        + delimiter.join(["0002", "C", "1", "Other"]) + "\n"
+        + delimiter.join(["0001", "B", "1", "Bread"]) + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(settings, "upload_chunk_rows", 2)
+    output = tmp_path / "result.json"
+    preview = parse_file(source, "csv", {}, output, preview=True)
+    assert preview["sample"][0][3] == f"Apples{delimiter} red"
+    result = parse_file(source, "csv", preview["mapping"], output)
+    assert result["summary"]["basket_count"] == 2
+    assert json.loads(output.with_suffix(".baskets").read_text()) == [["001", "B"], ["C"]]
+
+
+def test_processing_rejects_rows_beyond_configured_limit(tmp_path, monkeypatch):
+    source = tmp_path / "too-many.csv"
+    source.write_text("InvoiceNo,StockCode,Quantity\n1,A,1\n2,B,1\n3,C,1\n")
+    monkeypatch.setattr(settings, "upload_max_rows", 2)
+    with pytest.raises(ValueError, match="2-row processing limit"):
+        parse_file(source, "csv", {k: k for k in ("InvoiceNo", "StockCode", "Quantity")}, tmp_path / "result.json")
+
+
+def test_xlsx_displayed_leading_zeros_are_preserved(tmp_path):
+    from openpyxl import Workbook
+
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.append(["InvoiceNo", "StockCode", "Quantity"])
+    for invoice, code in ((1, 1), (2, 2)):
+        sheet.append([invoice, code, 1])
+        sheet.cell(sheet.max_row, 1).number_format = "0000"
+        sheet.cell(sheet.max_row, 2).number_format = "000"
+    source = tmp_path / "codes.xlsx"
+    workbook.save(source)
+    output = tmp_path / "result.json"
+    result = parse_file(source, "xlsx", {k: k for k in ("InvoiceNo", "StockCode", "Quantity")}, output)
+    assert set(result["products"]) == {"001", "002"}
+
+
+def test_optional_prices_reject_invalid_values_but_allow_zero_and_blank(tmp_path):
+    source = tmp_path / "prices.csv"
+    source.write_text(
+        "InvoiceNo,StockCode,Quantity,UnitPrice\n"
+        "1,A,1,-1\n2,B,1,bad\n3,C,1,0\n4,D,1,\n"
+    )
+    output = tmp_path / "result.json"
+    result = parse_file(source, "csv", {k: k for k in ("InvoiceNo", "StockCode", "Quantity", "UnitPrice")}, output)
+    assert result["summary"]["excluded"]["invalid_price"] == 2
+    assert result["summary"]["basket_count"] == 2
+    assert set(result["products"]) == {"C", "D"}
+
+
+def test_c_prefixed_transaction_policy_is_explicit(tmp_path):
+    source = tmp_path / "alphanumeric.csv"
+    source.write_text("InvoiceNo,StockCode,Quantity\nC100,A,1\nD200,B,1\n")
+    output = tmp_path / "result.json"
+    mapping = {k: k for k in ("InvoiceNo", "StockCode", "Quantity")}
+    with pytest.raises(ValueError, match="two valid"):
+        parse_file(source, "csv", mapping, output)
+    result = parse_file(source, "csv", mapping, output, exclude_c_prefixed_transactions=False)
+    assert result["summary"]["basket_count"] == 2
+    assert result["summary"]["excluded"]["cancelled"] == 0
+
+
+def test_default_upload_identity_preserves_existing_checksum_contract():
+    import hashlib
+
+    owner = uuid4()
+    mapping = {"InvoiceNo": "OrderID", "StockCode": "SKU", "Quantity": "Qty"}
+    digest = "a" * 64
+    legacy = hashlib.sha256(
+        f"{owner}:{digest}:{json.dumps(mapping, sort_keys=True)}".encode()
+    ).hexdigest()
+    assert storage_identity(owner, digest, mapping) == legacy
+    assert storage_identity(owner, digest, mapping, False) != legacy
 
 
 @pytest.mark.parametrize("format", ["csv", "xlsx"])
@@ -357,6 +439,17 @@ def test_private_source_cleanup_retains_referenced_and_recent_files(tmp_path):
     recent = sources / ("c" * 64 + ".csv")
     recent.write_text("new")
     assert list(candidates(tmp_path, {referenced}, 1000)) == [sources / f"{orphan}.csv"]
+    pending = tmp_path / "pending"
+    pending.mkdir()
+    old_pending = pending / f"{orphan}.zip"
+    active_pending = pending / f"{referenced}.csv"
+    old_pending.write_bytes(b"test")
+    active_pending.write_bytes(b"test")
+    os.utime(old_pending, (1, 1))
+    os.utime(active_pending, (1, 1))
+    assert set(candidates(tmp_path, {referenced}, 1000, {referenced})) == {
+        sources / f"{orphan}.csv", old_pending
+    }
 
 
 def test_slow_upload_transfer_is_bounded_and_safe(tmp_path, monkeypatch):

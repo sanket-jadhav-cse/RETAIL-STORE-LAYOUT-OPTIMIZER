@@ -1,3 +1,5 @@
+> Current storage and migration instructions are in [production-stabilization.md](production-stabilization.md). The disk-only guidance below describes the earlier deployment design and is superseded for Render Free.
+
 # Deployment and operations
 
 For the frontend-first Netlify setup, follow [the Netlify frontend guide](netlify-frontend-deployment.md). The root [netlify.toml](../netlify.toml) builds only `frontend/dist`; FastAPI and durable dataset storage require a separate backend deployment.

@@ -33,6 +33,7 @@ def test_additive_migration_and_pooled_identity():
                 "005_owner_history_index.py",
                 "006_submission_identity.py",
                 "007_dataset_processing_state.py",
+                "008_upload_lease.py",
             ]:
                 spec = importlib.util.spec_from_file_location(
                     "migration_test", Path("migrations/versions") / filename
@@ -85,6 +86,9 @@ def test_additive_migration_and_pooled_identity():
                 "processing_stage",
                 "processing_rows",
                 "processing_error",
+                "processing_claim_token",
+                "processing_lease_until",
+                "processing_attempts",
             }
             conn.execute(text(f"CREATE ROLE {role} NOLOGIN"))
             conn.execute(text(f"GRANT {role} TO CURRENT_USER"))

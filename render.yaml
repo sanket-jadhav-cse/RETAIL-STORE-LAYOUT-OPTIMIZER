@@ -18,15 +18,23 @@ services:
       - key: CORS_ALLOWED_ORIGINS
         sync: false
       - key: DATA_DIR
-        value: /var/data/retail
-      # Attach a persistent disk at /var/data before enabling uploads.
+        value: /tmp/retail
+      - key: STORAGE_BACKEND
+        value: supabase
+      - key: SUPABASE_STORAGE_BUCKET
+        value: retail-private
+      - key: SUPABASE_STORAGE_SERVICE_KEY
+        sync: false
       - key: MINING_MEMORY_MB
         value: 2048
       - key: MINING_RUNTIME_MEMORY_MB
         value: 384
+      - key: SERVICE_MEMORY_MB
+        value: 460
       - key: UPLOAD_RUNTIME_MEMORY_MB
         value: 384
+      - key: UPLOAD_TIMEOUT_SECONDS
+        value: 300
       - key: OPENBLAS_NUM_THREADS
         value: '1'
-# No paid plan/disk is provisioned. Attach persistent storage and choose sufficient
-# memory only after owner approval; see docs/deployment.md before deploying.
+# Source and basket artifacts are private Supabase Storage objects. /tmp is scratch only.

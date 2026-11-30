@@ -36,7 +36,10 @@ def test_schema_check_reports_missing_processing_columns():
     assert result["compatible"] is False
     assert result["code"] == "DATABASE_SCHEMA_MISMATCH"
     assert result["missing_columns"] == [
+        "processing_attempts",
+        "processing_claim_token",
         "processing_error",
+        "processing_lease_until",
         "processing_rows",
         "processing_stage",
     ]
@@ -45,7 +48,7 @@ def test_schema_check_reports_missing_processing_columns():
 def test_schema_check_accepts_processing_contract():
     result = check_schema(
         Engine(
-            ["processing_status", "processing_stage", "processing_rows", "processing_error"]
+            ["processing_status", "processing_stage", "processing_rows", "processing_error", "processing_claim_token", "processing_lease_until", "processing_attempts"]
         )
     )
     assert result["compatible"] is True

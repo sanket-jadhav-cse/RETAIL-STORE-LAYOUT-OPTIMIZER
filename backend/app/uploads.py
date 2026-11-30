@@ -4,6 +4,7 @@ Only generated storage IDs are used on disk. The original source remains private
 DATA_DIR must be on a durable volume in deployment. No remote storage provisioned.
 """
 
+import codecs
 import csv
 import hashlib
 import io
@@ -11,16 +12,17 @@ import json
 import logging
 import math
 import os
+import re
 import sqlite3
 import subprocess
 import sys
 import threading
 import time
 import zipfile
-import codecs
 from pathlib import Path, PurePosixPath
 
 from app.config import settings
+from app.logging_setup import configure_service_logging
 from fastapi import HTTPException
 
 CANONICAL = [
@@ -52,6 +54,7 @@ UPLOAD_SLOT = threading.BoundedSemaphore(1)
 MAX_COLUMNS = 40
 MAX_CELL = 8192
 logger = logging.getLogger(__name__)
+configure_service_logging()
 
 
 def normalize(value):
@@ -125,36 +128,31 @@ def detect_file(path):
         signature = raw.read(4)
     if signature[:2] == b"PK":
         try:
-            archive = zipfile.ZipFile(path)
-            bad = archive.testzip()
-            entries = archive.infolist()
-            if bad:
-                raise ValueError("The ZIP archive is corrupted")
-            if len(entries) > 1000 or any(e.flag_bits & 1 for e in entries):
-                raise ValueError("Encrypted or oversized ZIP archives are unsupported")
-            for entry in entries:
-                normalized_name = entry.filename.replace("\\", "/")
-                path_parts = PurePosixPath(normalized_name).parts
-                if (
-                    normalized_name.startswith("/")
-                    or ".." in path_parts
-                    or (entry.external_attr >> 16) & 0o170000 == 0o120000
-                ):
-                    raise ValueError("ZIP contains an unsafe path")
-            expanded = sum(e.file_size for e in entries)
-            if expanded > 120 * 1024**2:
-                raise ValueError("The archive expands beyond the 120 MiB parsing limit")
-            names = {e.filename.replace("\\", "/") for e in entries}
-            if "[Content_Types].xml" in names and "xl/workbook.xml" in names:
-                archive.close()
-                return "xlsx", None
-            csvs = [e for e in entries if Path(e.filename).suffix.casefold() == ".csv"]
-            if len(csvs) != 1 or any(Path(e.filename).suffix.casefold() in {".zip", ".xlsx"} for e in entries):
-                archive.close()
-                raise ValueError("ZIP must contain exactly one non-nested CSV file")
-            member = csvs[0].filename
-            archive.close()
-            return "csv", member
+            with zipfile.ZipFile(path) as archive:
+                entries = archive.infolist()
+                if len(entries) > 1000 or any(e.flag_bits & 1 for e in entries):
+                    raise ValueError("Encrypted or oversized ZIP archives are unsupported")
+                expanded = sum(e.file_size for e in entries)
+                if expanded > 120 * 1024**2:
+                    raise ValueError("The archive expands beyond the 120 MiB parsing limit")
+                for entry in entries:
+                    normalized_name = entry.filename.replace("\\", "/")
+                    path_parts = PurePosixPath(normalized_name).parts
+                    if (
+                        normalized_name.startswith("/")
+                        or ".." in path_parts
+                        or (entry.external_attr >> 16) & 0o170000 == 0o120000
+                    ):
+                        raise ValueError("ZIP contains an unsafe path")
+                if archive.testzip():
+                    raise ValueError("The ZIP archive is corrupted")
+                names = {e.filename.replace("\\", "/") for e in entries}
+                if "[Content_Types].xml" in names and "xl/workbook.xml" in names:
+                    return "xlsx", None
+                csvs = [e for e in entries if Path(e.filename).suffix.casefold() == ".csv"]
+                if len(csvs) != 1 or any(Path(e.filename).suffix.casefold() in {".zip", ".xlsx"} for e in entries):
+                    raise ValueError("ZIP must contain exactly one non-nested CSV file")
+                return "csv", csvs[0].filename
         except zipfile.BadZipFile:
             raise ValueError("The file has a ZIP signature but is not a valid archive") from None
     if signature.startswith(b"\xd0\xcf\x11\xe0"):
@@ -223,7 +221,15 @@ def file_rows(path, extension):
                     raise ValueError(
                         "Formula cells are unsupported; export values before uploading"
                     )
-                yield [c.value for c in row]
+                yield [
+                    str(c.value).zfill(len(c.number_format))
+                    if c.value is not None
+                    and c.data_type == "n"
+                    and isinstance(c.value, int)
+                    and re.fullmatch(r"0+", c.number_format or "")
+                    else c.value
+                    for c in row
+                ]
         finally:
             workbook.close()
 
@@ -242,9 +248,9 @@ def _parse_date(value):
     return None
 
 
-def _stream_process(rows, headers, mapping, output, source_hash=None):
+def _stream_process(rows, headers, mapping, output, source_hash=None, progress=None, exclude_c_prefixed_transactions=True):
     """Aggregate line items on disk, retaining only products and final baskets."""
-    from app.mining.preprocessing import identifier
+    from app.identifiers import identifier
 
     started = time.perf_counter()
     indexes = {field: headers.index(column) for field, column in mapping.items()}
@@ -254,6 +260,7 @@ def _stream_process(rows, headers, mapping, output, source_hash=None):
         "missing_product": 0,
         "cancelled": 0,
         "invalid_quantity": 0,
+        "invalid_price": 0,
         "exact_duplicates": 0,
     }
     original = 0
@@ -272,6 +279,8 @@ def _stream_process(rows, headers, mapping, output, source_hash=None):
                 if any(len(str(v)) > MAX_CELL for v in row if v is not None):
                     raise ValueError("A cell exceeds the 8192-character limit")
                 original += 1
+                if original > settings.upload_max_rows:
+                    raise ValueError(f"File exceeds the {settings.upload_max_rows:,}-row processing limit")
                 invoice = identifier(row[indexes["InvoiceNo"]])
                 product = identifier(row[indexes["StockCode"]])
                 quantity_raw = row[indexes["Quantity"]]
@@ -285,12 +294,22 @@ def _stream_process(rows, headers, mapping, output, source_hash=None):
                 if not product:
                     excluded["missing_product"] += 1
                     continue
-                if invoice.startswith("C"):
+                if exclude_c_prefixed_transactions and invoice.startswith("C"):
                     excluded["cancelled"] += 1
                     continue
                 if not math.isfinite(quantity) or quantity <= 0:
                     excluded["invalid_quantity"] += 1
                     continue
+                if "UnitPrice" in indexes:
+                    raw_price = row[indexes["UnitPrice"]]
+                    if raw_price is not None and str(raw_price).strip():
+                        try:
+                            price = float(str(raw_price).strip())
+                        except (TypeError, ValueError):
+                            price = math.nan
+                        if not math.isfinite(price) or price < 0:
+                            excluded["invalid_price"] += 1
+                            continue
                 description = ""
                 if "Description" in indexes and row[indexes["Description"]] is not None:
                     description = str(row[indexes["Description"]]).strip()
@@ -311,11 +330,15 @@ def _stream_process(rows, headers, mapping, output, source_hash=None):
                         latest_date = max(latest_date, parsed_date) if latest_date else parsed_date
                 if original % settings.upload_chunk_rows == 0:
                     db.commit()
+                    if progress:
+                        progress(original, "Cleaning")
                     logger.info(
                         "upload_chunk_processed",
                         extra={"stage": "preprocess", "rows": original, "elapsed_seconds": round(time.perf_counter() - started, 3)},
                     )
             db.commit()
+            if progress:
+                progress(original, "Aggregating")
             cleaned = db.execute("SELECT COUNT(*) FROM lines").fetchone()[0]
             basket_count = db.execute("SELECT COUNT(DISTINCT invoice) FROM lines").fetchone()[0]
             product_count = db.execute("SELECT COUNT(DISTINCT product) FROM lines").fetchone()[0]
@@ -361,7 +384,7 @@ def _stream_process(rows, headers, mapping, output, source_hash=None):
                 "basket_count": basket_count,
                 "product_count": product_count,
                 "repeated_product_lines": cleaned - db.execute("SELECT COUNT(*) FROM (SELECT invoice, product FROM lines GROUP BY invoice, product)").fetchone()[0],
-                "policy": "Streaming line-item aggregation; positive quantities retained; cancellation-prefixed invoices excluded; exact duplicate lines excluded.",
+                "policy": "Streaming line-item aggregation; positive quantities and nonnegative optional prices retained; exact duplicate lines excluded. " + ("C-prefixed transaction IDs excluded as cancellations." if exclude_c_prefixed_transactions else "C-prefixed transaction IDs retained."),
             }
             if earliest_date:
                 summary["transaction_start"] = earliest_date.isoformat()
@@ -376,7 +399,7 @@ def _stream_process(rows, headers, mapping, output, source_hash=None):
         work.unlink(missing_ok=True)
 
 
-def parse_file(path, extension, mapping, output, preview=False):
+def parse_file(path, extension, mapping, output, preview=False, progress=None, exclude_c_prefixed_transactions=True):
     rows = file_rows(path, extension)
     detected_format, _ = detect_file(path)
     try:
@@ -436,7 +459,8 @@ def parse_file(path, extension, mapping, output, preview=False):
             process_rows = file_rows(path, extension)
             next(process_rows, None)
             products, summary = _stream_process(
-                process_rows, headers, mapping, output
+                process_rows, headers, mapping, output, progress=progress,
+                exclude_c_prefixed_transactions=exclude_c_prefixed_transactions,
             )
             if any(len(code) > 200 or len(label) > 1000 for code, label in products.items()):
                 raise ValueError("Product identifiers must fit 200 characters and descriptions 1000 characters")
@@ -478,9 +502,12 @@ def parse_isolated(path, extension, mapping, output, preview=False):
     return data
 
 
-def storage_identity(owner, source_hash, mapping):
+def storage_identity(owner, source_hash, mapping, exclude_c_prefixed_transactions=True):
+    identity = f"{owner}:{source_hash}:{json.dumps(mapping, sort_keys=True)}"
+    if not exclude_c_prefixed_transactions:
+        identity += ":retain-c-prefix"
     return hashlib.sha256(
-        f"{owner}:{source_hash}:{json.dumps(mapping, sort_keys=True)}".encode()
+        identity.encode()
     ).hexdigest()
 
 

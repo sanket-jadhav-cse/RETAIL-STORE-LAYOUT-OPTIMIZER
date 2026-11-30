@@ -9,6 +9,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { beforeEach, afterEach, it, expect, vi } from "vitest";
 import DatasetUpload from "./DatasetUpload";
 import { api } from "./api";
+vi.mock("./auth", () => ({ useAuth: () => ({ user: { id: "planner-fixture" } }) }));
 vi.mock("./api", async (original) => ({
   ...(await original()),
   api: { get: vi.fn(), post: vi.fn() },
@@ -24,8 +25,42 @@ const renderUpload = () =>
     </QueryClientProvider>,
   );
 beforeEach(() => {
+  localStorage.clear();
   api.get.mockResolvedValue({ data: { max_bytes: 52428800 } });
   api.post.mockReset();
+});
+it("restores a queued job after refresh and stops on Ready", async () => {
+  localStorage.setItem("retailUpload:planner-fixture", "saved-job");
+  api.get.mockImplementation((path) =>
+    path.includes("upload-config")
+      ? Promise.resolve({ data: { max_bytes: 52428800 } })
+      : Promise.resolve({ data: {
+          dataset_id: "saved-job", name: "Recovered", processing_status: "Ready",
+          basket_count: 2, summary: { product_count: 2, cleaned_records: 2 },
+        } }),
+  );
+  renderUpload();
+  await screen.findByText("Dataset ready for mining");
+  expect(localStorage.getItem("retailUpload:planner-fixture")).toBeNull();
+  expect(api.get).toHaveBeenCalledWith("/datasets/saved-job/summary", expect.any(Object));
+});
+it("cancels a saved job request when the upload screen closes", async () => {
+  localStorage.setItem("retailUpload:planner-fixture", "saved-job");
+  api.get.mockImplementation((path, options) =>
+    path.includes("upload-config")
+      ? Promise.resolve({ data: { max_bytes: 52428800 } })
+      : new Promise((_, reject) => options.signal.addEventListener("abort", () => {
+          reject(Object.assign(new Error("canceled"), { code: "ERR_CANCELED" }));
+        })),
+  );
+  const view = renderUpload();
+  await waitFor(() => expect(api.get).toHaveBeenCalledWith(
+    "/datasets/saved-job/summary", expect.objectContaining({ signal: expect.any(AbortSignal) }),
+  ));
+  const signal = api.get.mock.calls.find(([path]) => path.includes("saved-job"))[1].signal;
+  view.unmount();
+  expect(signal.aborted).toBe(true);
+  expect(localStorage.getItem("retailUpload:planner-fixture")).toBe("saved-job");
 });
 afterEach(cleanup);
 it("maps aliases explicitly, uploads only on confirmation and prevents duplicate submissions", async () => {
@@ -65,11 +100,13 @@ it("maps aliases explicitly, uploads only on confirmation and prevents duplicate
   fireEvent.click(screen.getByRole("button", { name: "Validate & Continue" }));
   await screen.findByText("Preview and map columns");
   expect(screen.getByLabelText("InvoiceNo *")).toHaveValue("TransactionID");
+  fireEvent.click(screen.getByLabelText("Treat transaction IDs beginning with C as cancellations"));
   expect(api.post).toHaveBeenCalledTimes(1);
   const upload = screen.getByRole("button", { name: "Upload & Process" });
   fireEvent.click(upload);
   fireEvent.click(upload);
   await waitFor(() => expect(api.post).toHaveBeenCalledTimes(2));
+  expect(api.post.mock.calls[1][2].params.exclude_c_prefixed_transactions).toBe(false);
   expect(
     screen.getByRole("button", { name: /Uploading dataset/ }),
   ).toBeDisabled();

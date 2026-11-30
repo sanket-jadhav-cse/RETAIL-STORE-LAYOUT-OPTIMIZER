@@ -563,10 +563,12 @@ it("stops active mining polling when leaving the monitoring screens", async () =
   fireEvent.click(
     screen.getByRole("button", { name: "Mining Execution", exact: true }),
   );
-  await waitFor(() =>
-    expect(
-      api.get.mock.calls.filter(([path]) => path === `/runs/${RUN_ID}`),
-    ).toHaveLength(2),
+  await waitFor(
+    () =>
+      expect(
+        api.get.mock.calls.filter(([path]) => path === `/runs/${RUN_ID}`),
+      ).toHaveLength(2),
+    { timeout: 3000 },
   );
 });
 

@@ -39,3 +39,13 @@ def test_cors_origins_ignore_deployment_whitespace_and_trailing_slashes():
     assert parse_cors_origins(
         " http://localhost:5173/ , https://dashboard.example.test "
     ) == ["http://localhost:5173", "https://dashboard.example.test"]
+def test_transaction_pooler_rejected_for_scheduler():
+    import pytest
+    from sqlalchemy.engine import make_url
+    from app.config import validate_scheduler_connection_mode
+
+    session = make_url("postgresql+psycopg://user:pass@aws-1-region.pooler.supabase.com:5432/postgres")
+    transaction = make_url("postgresql+psycopg://user:pass@aws-1-region.pooler.supabase.com:6543/postgres")
+    validate_scheduler_connection_mode(session)
+    with pytest.raises(ValueError, match="Session pooler"):
+        validate_scheduler_connection_mode(transaction)

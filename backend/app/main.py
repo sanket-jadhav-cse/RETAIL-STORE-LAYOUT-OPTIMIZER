@@ -5,28 +5,30 @@ import io
 import json
 import logging
 import os
+import shutil
 import tempfile
 import time
 from contextlib import asynccontextmanager
-from datetime import date
 from pathlib import Path
 from typing import Annotated
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from app.auth import Identity, current_user
 from app.config import Session, engine, parse_cors_origins, settings
 from app.models import Adjacency, AssociationRule, Dataset, MiningRun, Product
-from app.schemas import DatasetOut, DatasetUpdate, RunHistory, RunInput, RunName, RunOut
 from app.schema_compat import check_schema
+from app.schemas import DatasetOut, DatasetUpdate, RunHistory, RunInput, RunName, RunOut
+from app.storage import StorageError, object_key, storage
 from app.uploads import UPLOAD_SLOT, column_mapping, parse_isolated, storage_identity
 from app.worker import LOCK_ID, Runner
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import AwareDatetime
 from sqlalchemy import String, cast, func, or_, select, text
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.orm import defer
+from sqlalchemy.orm import defer, sessionmaker
+from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 
 runner = Runner()
@@ -180,11 +182,24 @@ def pair_dict(row, labels):
 
 @app.get("/api/v1/health")
 def health():
+    if (not schema_status.get("compatible") or runner.state == "schema_incompatible") and not (runner.thread and runner.thread.is_alive()):
+        refreshed = check_schema(engine)
+        schema_status.update(refreshed)
+        if refreshed["compatible"]:
+            try:
+                runner.start()
+            except Exception:
+                logger.exception("scheduler_recovery_start_failed")
     with Session() as session:
         session.execute(text("SELECT 1"))
-    compatible = schema_status.get("compatible", False)
-    return {
-        "status": "ok" if compatible else "degraded",
+    compatible = schema_status.get("compatible", False) and runner.state != "schema_incompatible"
+    configured = settings.storage_backend == "local" or bool(
+        settings.supabase_url and settings.supabase_storage_service_key
+    )
+    result = {
+        "status": "ok" if compatible and configured else "degraded",
+        "storage_configured": configured,
+        "storage_backend": settings.storage_backend,
         "mining_available": runner.ready,
         "scheduler_state": runner.state,
         "schema_compatible": compatible,
@@ -193,6 +208,7 @@ def health():
         "schema_expected_revision": schema_status.get("expected_revision"),
         "schema_missing_columns": schema_status.get("missing_columns", []),
     }
+    return JSONResponse(result, status_code=200 if compatible and configured else 503)
 
 
 @app.get("/api/v1/datasets", response_model=list[DatasetOut])
@@ -231,7 +247,7 @@ def summary(id: UUID, session: DB):
 def upload_config(user: Annotated[Identity, Depends(current_user)]):
     return {
         "formats": ["csv", "xlsx", "zip"],
-        "max_bytes": settings.upload_max_bytes,
+        "max_bytes": settings.effective_upload_max_bytes,
         "max_rows": settings.upload_max_rows,
         "max_columns": 40,
     }
@@ -247,7 +263,7 @@ async def receive_upload(request, target):
             async with asyncio.timeout(settings.upload_timeout_seconds):
                 async for chunk in request.stream():
                     size += len(chunk)
-                    if size > settings.upload_max_bytes:
+                    if size > settings.effective_upload_max_bytes:
                         raise HTTPException(413, "File exceeds the upload size limit")
                     stream.write(chunk)
                     digest.update(chunk)
@@ -298,6 +314,7 @@ async def upload_dataset(
     name: Annotated[str, Query(min_length=1, max_length=200)],
     mapping: Annotated[str, Query(max_length=4000)],
     description: Annotated[str, Query(max_length=1000)] = "",
+    exclude_c_prefixed_transactions: bool = True,
 ):
     try:
         values = json.loads(mapping)
@@ -317,8 +334,7 @@ async def upload_dataset(
                 values = column_mapping(preview["columns"], values)
             except ValueError as exc:
                 raise HTTPException(422, str(exc)) from None
-            detected_format = preview.get("detected_format", format)
-            checksum = storage_identity(session.info["user_id"], source_hash, values)
+            checksum = storage_identity(session.info["user_id"], source_hash, values, exclude_c_prefixed_transactions)
             session.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": int(checksum[:15], 16)})
             existing = session.scalar(
                 select(Dataset).where(
@@ -328,60 +344,71 @@ async def upload_dataset(
             )
             if existing and existing.processing_status != "Failed":
                 return DatasetOut.model_validate(existing)
-            pending = settings.data_dir / "pending"
-            pending.mkdir(parents=True, exist_ok=True, mode=0o700)
-            pending_target = pending / f"{checksum}.{detected_format}"
-            os.chmod(source, 0o600)
-            os.replace(source, pending_target)
-            logger.info("upload_job_created", extra={"stage": "queued", "dataset_id": checksum, "rows": 0})
+            dataset_id = existing.dataset_id if existing else uuid4()
+            key = object_key(session.info["user_id"], dataset_id, uuid4(), "source", format)
+            try:
+                stored_hash, stored_bytes = await run_in_threadpool(storage().put, key, source)
+            except StorageError as exc:
+                raise HTTPException(503, str(exc)) from None
+            if stored_hash != source_hash:
+                storage().delete(key)
+                raise HTTPException(503, "Source integrity check failed before queuing")
+            logger.info("upload_source_stored", extra={"stage": "storage", "dataset_id": str(dataset_id), "bytes": stored_bytes})
             upload_metadata = {
                 "source_sha256": source_hash,
-                "format": detected_format,
+                "source_key": key,
+                "format": format,
                 "mapping": values,
+                "exclude_c_prefixed_transactions": exclude_c_prefixed_transactions,
             }
-            if existing:
-                # A failed checksum-identical upload is a safe idempotent retry:
-                # reuse the dataset identity while replacing only its pending
-                # processing input and transient state.
-                existing.name = clean_name
-                existing.description = description.strip() or None
-                existing.summary = {
-                    "upload": upload_metadata,
-                    "original_records": 0,
-                    "cleaned_records": 0,
-                    "excluded": {},
-                }
-                existing.basket_count = 0
-                existing.processing_status = "Processing"
-                existing.processing_stage = "Queued"
-                existing.processing_rows = 0
-                existing.processing_error = None
+            try:
+                if existing:
+                    # A failed checksum-identical upload reuses the dataset identity.
+                    existing.name = clean_name
+                    existing.description = description.strip() or None
+                    existing.summary = {
+                        "upload": upload_metadata,
+                        "original_records": 0,
+                        "cleaned_records": 0,
+                        "excluded": {},
+                    }
+                    existing.basket_count = 0
+                    existing.processing_status = "Processing"
+                    existing.processing_stage = "Queued"
+                    existing.processing_rows = 0
+                    existing.processing_error = None
+                    existing.processing_claim_token = None
+                    existing.processing_lease_until = None
+                    existing.processing_attempts = 0
+                    session.commit()
+                    logger.info("upload_job_created", extra={"stage": "queued", "dataset_id": str(dataset_id)})
+                    return DatasetOut.model_validate(existing)
+                dataset = Dataset(
+                    dataset_id=dataset_id,
+                    owner_id=session.info["user_id"],
+                    is_shared=False,
+                    name=clean_name,
+                    description=description.strip() or None,
+                    source="Private uploaded retail transactions",
+                    version="sha256:" + source_hash[:12],
+                    checksum=checksum,
+                    basket_count=0,
+                    summary={"upload": upload_metadata, "original_records": 0, "cleaned_records": 0, "excluded": {}},
+                    processing_status="Processing",
+                    processing_stage="Queued",
+                    processing_rows=0,
+                )
+                session.add(dataset)
                 session.commit()
-                return DatasetOut.model_validate(existing)
-            dataset = Dataset(
-                owner_id=session.info["user_id"],
-                is_shared=False,
-                name=clean_name,
-                description=description.strip() or None,
-                source="Private uploaded retail transactions",
-                version="sha256:" + source_hash[:12],
-                checksum=checksum,
-                basket_count=0,
-                summary={
-                    "upload": {
-                        **upload_metadata,
-                    },
-                    "original_records": 0,
-                    "cleaned_records": 0,
-                    "excluded": {},
-                },
-                processing_status="Processing",
-                processing_stage="Queued",
-                processing_rows=0,
-            )
-            session.add(dataset)
-            session.commit()
-            return DatasetOut.model_validate(dataset)
+                logger.info("upload_job_created", extra={"stage": "queued", "dataset_id": str(dataset_id)})
+                return DatasetOut.model_validate(dataset)
+            except Exception:
+                session.rollback()
+                try:
+                    storage().delete(key)
+                except StorageError:
+                    logger.exception("orphan_source_cleanup_failed", extra={"dataset_id": str(dataset_id)})
+                raise
     finally:
         UPLOAD_SLOT.release()
 
@@ -412,9 +439,21 @@ def download_source(id: UUID, session: DB):
         raise HTTPException(
             403, "Only your retained private source files can be downloaded"
         )
-    extension = dataset.summary.get("upload", {}).get("format")
-    if extension not in ("csv", "xlsx"):
+    upload = dataset.summary.get("upload", {})
+    extension = upload.get("format")
+    key = upload.get("source_key")
+    if extension not in ("csv", "xlsx", "zip"):
         raise HTTPException(404, "Source file was not retained")
+    if key:
+        settings.data_dir.mkdir(parents=True, exist_ok=True)
+        directory = Path(tempfile.mkdtemp(prefix=".download-", dir=settings.data_dir))
+        path = directory / f"source.{extension}"
+        try:
+            storage().get(key, path, upload.get("source_sha256"))
+        except StorageError as exc:
+            shutil.rmtree(directory, ignore_errors=True)
+            raise HTTPException(503, str(exc)) from None
+        return FileResponse(path, filename=f"retail-dataset-{id}.{extension}", background=BackgroundTask(shutil.rmtree, directory, ignore_errors=True))
     path = settings.data_dir / "sources" / f"{dataset.checksum}.{extension}"
     if not path.is_file():
         raise HTTPException(404, "Source file is unavailable on this host")
@@ -457,7 +496,8 @@ def create_run(
     dataset = get(session, Dataset, body.dataset_id)
     if dataset.processing_status != "Ready":
         raise HTTPException(409, "Select a ready, unarchived dataset")
-    if not (settings.data_dir / f"{dataset.checksum}.json").is_file():
+    basket_key = (dataset.summary or {}).get("basket_key")
+    if not basket_key and not (settings.data_dir / f"{dataset.checksum}.json").is_file():
         raise HTTPException(
             409, "Dataset basket artifact is unavailable; import dataset on this host"
         )
@@ -676,12 +716,6 @@ def adjacencies(
     return pair_results(run, session, page, page_size, min_lift, min_confidence, search)
 
 
-def report_data(id, session):
-    run = completed(session, id)
-    dataset = get(session, Dataset, run.dataset_id)
-    return run, dataset, names(session, run.dataset_id)
-
-
 @app.get("/api/v1/runs/{id}/report")
 def report(
     id: UUID,
@@ -706,8 +740,9 @@ def report(
 
 @app.get("/api/v1/runs/{id}/report.csv")
 def report_csv(id: UUID, session: DB):
-    _, _, labels = report_data(id, session)
-    stream = io.StringIO()
+    completed(session, id)
+    owner_id = session.info["user_id"]
+    factory = sessionmaker(bind=session.get_bind(), expire_on_commit=False)
     fields = [
         "rank",
         "product_a",
@@ -720,29 +755,49 @@ def report_csv(id: UUID, session: DB):
         "lift",
         "rationale",
     ]
-    writer = csv.DictWriter(stream, fieldnames=fields, extrasaction="ignore")
-    writer.writeheader()
-    for row in session.scalars(
-        select(Adjacency).where(Adjacency.run_id == id).order_by(Adjacency.rank)
-    ):
-        data = pair_dict(row, labels)
-        # Prevent spreadsheet formula injection in untrusted descriptions/codes.
-        writer.writerow(
-            {
-                k: (
-                    "'" + v
-                    if isinstance(v, str)
-                    and (
-                        v.startswith(("\t", "\r", "\n"))
-                        or v.lstrip().startswith(("=", "+", "-", "@"))
-                    )
-                    else v
+
+    def rows():
+        buffer = io.StringIO()
+        writer = csv.DictWriter(buffer, fieldnames=fields, extrasaction="ignore")
+        writer.writeheader()
+        yield buffer.getvalue()
+        buffer.seek(0)
+        buffer.truncate(0)
+        with factory(info={"user_id": owner_id}) as export_session:
+            run = completed(export_session, id)
+            labels = names(export_session, run.dataset_id)
+            query = (
+                select(Adjacency)
+                .where(Adjacency.run_id == id)
+                .order_by(Adjacency.rank)
+                .execution_options(yield_per=500)
+            )
+            for index, row in enumerate(export_session.scalars(query), 1):
+                data = pair_dict(row, labels)
+                # Prevent spreadsheet formula injection in untrusted descriptions/codes.
+                writer.writerow(
+                    {
+                        k: (
+                            "'" + v
+                            if isinstance(v, str)
+                            and (
+                                v.startswith(("\t", "\r", "\n"))
+                                or v.lstrip().startswith(("=", "+", "-", "@"))
+                            )
+                            else v
+                        )
+                        for k, v in data.items()
+                    }
                 )
-                for k, v in data.items()
-            }
-        )
-    return Response(
-        stream.getvalue(),
+                if index % 100 == 0:
+                    yield buffer.getvalue()
+                    buffer.seek(0)
+                    buffer.truncate(0)
+            if buffer.tell():
+                yield buffer.getvalue()
+
+    return StreamingResponse(
+        rows(),
         media_type="text/csv",
         headers={
             "Content-Disposition": f'attachment; filename="recommendations-{id}.csv"'
