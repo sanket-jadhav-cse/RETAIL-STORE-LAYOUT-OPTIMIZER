@@ -44,7 +44,14 @@ async def lifespan(app):
     else:
         runner.ready = False
         runner.state = "schema_incompatible"
-        logger.error("database_schema_incompatible", extra=schema_status)
+        logger.error(
+            "database_schema_incompatible",
+            extra={
+                "schema_code": schema_status.get("code"),
+                "expected_revision": schema_status.get("expected_revision"),
+                "missing_columns": schema_status.get("missing_columns", []),
+            },
+        )
     yield
     runner.close()
     engine.dispose()
