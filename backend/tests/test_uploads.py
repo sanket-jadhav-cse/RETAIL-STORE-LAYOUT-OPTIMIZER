@@ -75,10 +75,12 @@ def test_zip_named_csv_and_cp1252_csv(tmp_path):
     with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as output:
         output.writestr(
             "online_retail.csv",
-            "InvoiceNo,StockCode,Description,Quantity\n1,A,Caf\u00e9,1\n".encode(),
+            "InvoiceNo,StockCode,Description,Quantity\n1,A,Caf\u00e9,1\n2,B,Bread,1\n".encode(),
         )
     result = parse_file(archive, "csv", {}, tmp_path / "zip-output", preview=True)
     assert result["detected_format"] == "csv"
+    processed = parse_file(archive, "csv", result["mapping"], tmp_path / "zip-processed")
+    assert processed["summary"]["basket_count"] == 2
     cp = tmp_path / "legacy.csv"
     cp.write_bytes("InvoiceNo,StockCode,Description,Quantity\n1,A,Caf\xe9,1\n".encode("cp1252"))
     assert parse_file(cp, "csv", {}, tmp_path / "cp-output", preview=True)["sample"][0][2] == "Café"
@@ -101,6 +103,30 @@ def test_delimited_bom_quoted_values_and_cross_chunk_baskets(tmp_path, monkeypat
     result = parse_file(source, "csv", preview["mapping"], output)
     assert result["summary"]["basket_count"] == 2
     assert json.loads(output.with_suffix(".baskets").read_text()) == [["001", "B"], ["C"]]
+
+
+def test_batched_aggregation_preserves_duplicates_dates_and_complete_baskets(tmp_path, monkeypatch):
+    source = tmp_path / "transactions.csv"
+    source.write_text(
+        "InvoiceNo,StockCode,Quantity,Description,InvoiceDate\n"
+        "001,A,1,Apple,2010-12-01 08:26:00\n"
+        "002,B,1,Bread,12/02/2010 09:30\n"
+        "001,C,1,Cereal,2010-12-03\n"
+        "001,A,1,Apple,2010-12-01 08:26:00\n"
+        "002,B,1,Bread,12/02/2010 09:30\n"
+        "002,D,1,Drink,2010-12-04\n"
+    )
+    monkeypatch.setattr(settings, "upload_chunk_rows", 2)
+    output = tmp_path / "result.json"
+    mapping = {name: name for name in ("InvoiceNo", "StockCode", "Quantity", "Description", "InvoiceDate")}
+    result = parse_file(source, "csv", mapping, output)
+    summary = result["summary"]
+    assert summary["original_records"] == 6
+    assert summary["cleaned_records"] == 4
+    assert summary["excluded"]["exact_duplicates"] == 2
+    assert summary["transaction_start"] == "2010-12-01"
+    assert summary["transaction_end"] == "2010-12-04"
+    assert json.loads(output.with_suffix(".baskets").read_text()) == [["A", "C"], ["B", "D"]]
 
 
 def test_processing_rejects_rows_beyond_configured_limit(tmp_path, monkeypatch):
@@ -164,6 +190,12 @@ def test_default_upload_identity_preserves_existing_checksum_contract():
     ).hexdigest()
     assert storage_identity(owner, digest, mapping) == legacy
     assert storage_identity(owner, digest, mapping, False) != legacy
+
+
+def test_upload_config_exposes_background_job_timeout(client):
+    response = client.get("/api/v1/upload-config")
+    assert response.status_code == 200
+    assert response.json()["job_timeout_seconds"] == settings.upload_job_timeout_seconds
 
 
 @pytest.mark.parametrize("format", ["csv", "xlsx"])

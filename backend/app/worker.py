@@ -508,38 +508,63 @@ class Runner:
             target=execute_upload, args=(dataset_id, str(token))
         )
         child.start()
-        deadline = time.monotonic() + settings.upload_timeout_seconds
-        next_heartbeat = time.monotonic() + 2
+        started = time.monotonic()
+        deadline = started + settings.upload_job_timeout_seconds
+        stall_deadline = started + settings.upload_stall_timeout_seconds
+        next_heartbeat = started + 2
+        last_progress = ("Initializing", 0)
         memory_reason = None
         peak_worker_rss = 0.0
         peak_service_mb = 0.0
+        timed_out = False
+        timeout_reason = None
         try:
-            while child.is_alive() and time.monotonic() < deadline and not self.stop_event.wait(0.2):
+            while child.is_alive() and not self.stop_event.wait(0.2):
+                current = time.monotonic()
+                if current >= deadline:
+                    break
                 peak_worker_rss = max(peak_worker_rss, _current_rss_mb(child.pid))
                 peak_service_mb = max(peak_service_mb, _service_memory_mb() or 0.0)
                 memory_reason = _memory_violation(child, settings.effective_upload_memory_mb)
                 if memory_reason:
                     break
-                if time.monotonic() >= next_heartbeat:
+                if current >= next_heartbeat or current >= stall_deadline:
                     self.ensure_lock()
                     with Session.begin() as session:
-                        session.execute(
+                        progress = session.execute(
                             update(Dataset)
                             .where(Dataset.dataset_id == UUID(dataset_id), Dataset.processing_claim_token == token, Dataset.processing_status == "Processing")
                             .values(processing_lease_until=now() + timedelta(seconds=20))
-                        )
+                            .returning(Dataset.processing_stage, Dataset.processing_rows)
+                        ).first()
+                    if progress is None:
+                        raise RuntimeError("Upload claim was replaced during processing")
+                    observed = (progress.processing_stage, progress.processing_rows)
+                    if observed != last_progress:
+                        last_progress = observed
+                        stall_deadline = time.monotonic() + settings.upload_stall_timeout_seconds
                     next_heartbeat = time.monotonic() + 2
+                    if time.monotonic() >= stall_deadline:
+                        break
+            timed_out = child.is_alive() and not self.stop_event.is_set() and not memory_reason
+            if timed_out:
+                timeout_reason = "total" if time.monotonic() >= deadline else "stalled"
             if child.is_alive():
                 self.stop_child(child)
                 with Session.begin() as session:
                     dataset = session.get(Dataset, UUID(dataset_id))
                     if dataset and dataset.processing_status == "Processing" and dataset.processing_claim_token == token:
-                        dataset.processing_status = "Failed"
-                        dataset.processing_stage = "Failed"
-                        dataset.processing_error = (
-                            f"{memory_reason}; retry with a smaller file" if memory_reason
-                            else "Upload processing timed out or exceeded the configured resource limit; retry with a smaller file or lower-resource configuration"
-                        )
+                        if self.stop_event.is_set():
+                            dataset.processing_stage = "Queued"
+                            dataset.processing_error = None
+                        else:
+                            dataset.processing_status = "Failed"
+                            dataset.processing_stage = "Failed"
+                            dataset.processing_error = (
+                                f"{memory_reason}; retry with a smaller file" if memory_reason
+                                else f"Upload processing exceeded the {settings.upload_job_timeout_seconds}-second total job limit; check the processing logs" if timeout_reason == "total"
+                                else f"Upload processing made no progress for {settings.upload_stall_timeout_seconds} seconds at {last_progress[1]} rows; retry or inspect the processing logs"
+                            )
                         dataset.processing_claim_token = None
                         dataset.processing_lease_until = None
             else:
@@ -567,7 +592,7 @@ class Runner:
                             extra={"stage": "worker_exit", "dataset_id": dataset_id, "exit_code": exit_code, "peak_rss_mb": _rss_mb()},
                         )
         finally:
-            logger.info("upload_process_finished", extra={"dataset_id": dataset_id, "exit_code": child.exitcode, "peak_worker_rss_mb": round(peak_worker_rss, 1), "peak_service_mb": round(peak_service_mb, 1), "memory_reason": memory_reason})
+            logger.info("upload_process_finished", extra={"dataset_id": dataset_id, "exit_code": child.exitcode, "peak_worker_rss_mb": round(peak_worker_rss, 1), "peak_service_mb": round(peak_service_mb, 1), "memory_reason": memory_reason, "timed_out": timed_out, "timeout_reason": timeout_reason, "rows": last_progress[1]})
             if child.is_alive():
                 self.stop_child(child)
             child.close()

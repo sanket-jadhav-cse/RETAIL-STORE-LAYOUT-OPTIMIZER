@@ -147,6 +147,36 @@ def test_storage_interruption_retries_then_fails(client, monkeypatch):
     assert result["processing_error"]
 
 
+def _sleeping_upload_job(dataset_id, claim_token):
+    import time
+
+    time.sleep(30)
+
+
+def test_background_job_timeout_is_separate_from_request_timeout(client, monkeypatch):
+    import time
+
+    source = b"InvoiceNo,StockCode,Quantity\n1,A,1\n2,B,1\n"
+    response = client.post(
+        "/api/v1/datasets",
+        params={"format": "csv", "name": "Slow worker fixture", "mapping": json.dumps({
+            "InvoiceNo": "InvoiceNo", "StockCode": "StockCode", "Quantity": "Quantity"
+        })},
+        content=source,
+    )
+    assert response.status_code == 202
+    monkeypatch.setattr(worker, "execute_upload", _sleeping_upload_job)
+    monkeypatch.setattr(settings, "upload_timeout_seconds", 0.01)
+    monkeypatch.setattr(settings, "upload_job_timeout_seconds", 1)
+    monkeypatch.setattr(settings, "upload_stall_timeout_seconds", 30)
+    started = time.monotonic()
+    assert worker.Runner().process_next_upload()
+    assert time.monotonic() - started >= 0.8
+    result = client.get(f"/api/v1/datasets/{response.json()['dataset_id']}/summary").json()
+    assert result["processing_status"] == "Failed"
+    assert "total job limit" in result["processing_error"]
+
+
 def test_stale_worker_cannot_process_reclaimed_job(client, store):
     source = b"InvoiceNo,StockCode,Quantity\n1,A,1\n2,B,1\n"
     response = client.post(

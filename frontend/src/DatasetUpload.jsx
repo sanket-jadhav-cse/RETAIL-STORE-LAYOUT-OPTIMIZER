@@ -122,7 +122,12 @@ export default function DatasetUpload({ onReady, onNavigate }) {
     }
     if (initialStatus !== "processing" && initialStatus !== "queued") return dataset;
     let transientFailures = 0;
-    for (let attempt = 0; attempt < 240; attempt += 1) {
+    const pollIntervalMs = 5000;
+    const pollLimit = Math.ceil(
+      (((configuration.data?.job_timeout_seconds || 1800) + 180) * 1000) /
+        pollIntervalMs,
+    );
+    for (let attempt = 0; attempt < pollLimit; attempt += 1) {
       if (signal?.aborted) return null;
       try {
         const { data } = await api.get(`/datasets/${dataset.dataset_id}/summary`, {
@@ -154,7 +159,7 @@ export default function DatasetUpload({ onReady, onNavigate }) {
         if (transientFailures >= 5) throw pollError;
         setStatus("Reconnecting to processing job…");
       }
-      await new Promise((resolve) => setTimeout(resolve, Math.min(1500 * 2 ** transientFailures, 12000)));
+      await new Promise((resolve) => setTimeout(resolve, Math.min(pollIntervalMs * 2 ** transientFailures, 15000)));
     }
     throw new Error("Dataset processing is taking longer than expected. Check the dataset status and retry if it failed.");
   }

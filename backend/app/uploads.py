@@ -1,7 +1,7 @@
 """Bounded private upload parsing; parser runs in a time/memory limited child.
 
-Only generated storage IDs are used on disk. The original source remains private;
-DATA_DIR must be on a durable volume in deployment. No remote storage provisioned.
+Only generated storage IDs are used on disk. The original source remains private
+in the configured storage backend; DATA_DIR holds replayable scratch files.
 """
 
 import codecs
@@ -173,12 +173,12 @@ def column_mapping(headers, mapping):
     return mapping
 
 
-def file_rows(path, extension):
-    detected, member = detect_file(path)
+def file_rows(path, extension, detected_file=None, encoding=None):
+    detected, member = detected_file or detect_file(path)
     if detected == "csv":
         archive = zipfile.ZipFile(path) if member else None
         binary = archive.open(member) if archive else path.open("rb")
-        stream = io.TextIOWrapper(binary, encoding=_csv_encoding(path, member), newline="")
+        stream = io.TextIOWrapper(binary, encoding=encoding or _csv_encoding(path, member), newline="")
         try:
             sample = stream.read(65536)
             if not sample.strip() or "\x00" in sample:
@@ -240,12 +240,13 @@ def _parse_date(value):
     from datetime import datetime
 
     value = str(value).strip()
-    for pattern in ("%m/%d/%Y %H:%M", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
+    try:
+        return datetime.fromisoformat(value).date()
+    except ValueError:
         try:
-            return datetime.strptime(value, pattern).date()
+            return datetime.strptime(value, "%m/%d/%Y %H:%M").date()
         except ValueError:
-            continue
-    return None
+            return None
 
 
 def _stream_process(rows, headers, mapping, output, source_hash=None, progress=None, exclude_c_prefixed_transactions=True):
@@ -268,9 +269,25 @@ def _stream_process(rows, headers, mapping, output, source_hash=None, progress=N
     latest_date = None
     try:
         with sqlite3.connect(work) as db:
+            # This database is scratch: a failed worker replays the durable
+            # source from the beginning. Avoid fsync on every 5,000-row batch.
+            db.execute("PRAGMA synchronous=OFF")
             db.execute(
                 "CREATE TABLE lines (line_key TEXT PRIMARY KEY, invoice TEXT NOT NULL, product TEXT NOT NULL, description TEXT NOT NULL)"
             )
+            pending = []
+
+            def flush_lines():
+                if pending:
+                    before = db.total_changes
+                    db.executemany(
+                        "INSERT OR IGNORE INTO lines(line_key, invoice, product, description) VALUES (?, ?, ?, ?)",
+                        pending,
+                    )
+                    excluded["exact_duplicates"] += len(pending) - (db.total_changes - before)
+                    pending.clear()
+                db.commit()
+
             for row in rows:
                 if not any(v is not None and str(v).strip() for v in row):
                     continue
@@ -316,27 +333,21 @@ def _stream_process(rows, headers, mapping, output, source_hash=None, progress=N
                 line_key = hashlib.sha256(
                     json.dumps(row, default=str, ensure_ascii=False).encode("utf-8")
                 ).hexdigest()
-                inserted = db.execute(
-                    "INSERT OR IGNORE INTO lines(line_key, invoice, product, description) VALUES (?, ?, ?, ?)",
-                    (line_key, invoice, product, description),
-                ).rowcount
-                if not inserted:
-                    excluded["exact_duplicates"] += 1
-                    continue
+                pending.append((line_key, invoice, product, description))
                 if "InvoiceDate" in indexes:
                     parsed_date = _parse_date(row[indexes["InvoiceDate"]])
                     if parsed_date:
                         earliest_date = min(earliest_date, parsed_date) if earliest_date else parsed_date
                         latest_date = max(latest_date, parsed_date) if latest_date else parsed_date
                 if original % settings.upload_chunk_rows == 0:
-                    db.commit()
+                    flush_lines()
                     if progress:
                         progress(original, "Cleaning")
                     logger.info(
                         "upload_chunk_processed",
                         extra={"stage": "preprocess", "rows": original, "elapsed_seconds": round(time.perf_counter() - started, 3)},
                     )
-            db.commit()
+            flush_lines()
             if progress:
                 progress(original, "Aggregating")
             cleaned = db.execute("SELECT COUNT(*) FROM lines").fetchone()[0]
@@ -400,8 +411,10 @@ def _stream_process(rows, headers, mapping, output, source_hash=None, progress=N
 
 
 def parse_file(path, extension, mapping, output, preview=False, progress=None, exclude_c_prefixed_transactions=True):
-    rows = file_rows(path, extension)
-    detected_format, _ = detect_file(path)
+    detected_file = detect_file(path)
+    detected_format, member = detected_file
+    encoding = _csv_encoding(path, member) if detected_format == "csv" else None
+    rows = file_rows(path, extension, detected_file, encoding)
     try:
         first = next(rows, None)
         if not first:
@@ -456,7 +469,7 @@ def parse_file(path, extension, mapping, output, preview=False, progress=None, e
             )
         else:
             mapping = column_mapping(headers, mapping)
-            process_rows = file_rows(path, extension)
+            process_rows = file_rows(path, extension, detected_file, encoding)
             next(process_rows, None)
             products, summary = _stream_process(
                 process_rows, headers, mapping, output, progress=progress,

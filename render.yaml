@@ -35,6 +35,10 @@ services:
         value: 384
       - key: UPLOAD_TIMEOUT_SECONDS
         value: 300
+      - key: UPLOAD_JOB_TIMEOUT_SECONDS
+        value: 1800
+      - key: UPLOAD_STALL_TIMEOUT_SECONDS
+        value: 180
       - key: OPENBLAS_NUM_THREADS
         value: '1'
 # Source and basket artifacts are private Supabase Storage objects. /tmp is scratch only.
