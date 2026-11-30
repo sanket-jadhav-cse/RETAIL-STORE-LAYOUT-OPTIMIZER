@@ -257,6 +257,7 @@ def upload_config(user: Annotated[Identity, Depends(current_user)]):
         "max_bytes": settings.effective_upload_max_bytes,
         "max_rows": settings.upload_max_rows,
         "max_columns": 40,
+        "job_timeout_seconds": settings.upload_job_timeout_seconds,
     }
 
 

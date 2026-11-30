@@ -46,6 +46,8 @@ class Settings(BaseSettings):
     upload_max_bytes: int = Field(default=50 * 1024**2, ge=1024, le=100 * 1024**2)
     upload_max_rows: int = Field(default=600000, ge=2, le=1000000)
     upload_timeout_seconds: int = Field(default=120, ge=5, le=300)
+    upload_job_timeout_seconds: int = Field(default=1800, ge=120, le=3600)
+    upload_stall_timeout_seconds: int = Field(default=180, ge=30, le=900)
     upload_memory_mb: int = Field(default=2048, ge=512, le=4096)
     upload_runtime_memory_mb: int = Field(default=384, ge=256, le=4096)
     upload_chunk_rows: int = Field(default=5000, ge=100, le=50000)

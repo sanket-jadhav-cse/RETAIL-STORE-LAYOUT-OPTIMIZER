@@ -9,7 +9,7 @@ FIELDS = {
     "source_bytes", "elapsed_seconds", "peak_rss_mb", "peak_worker_rss_mb",
     "peak_service_mb", "exit_code", "memory_reason", "attempt", "state",
     "lock_id", "acquired", "retry_delay_seconds", "exception_type",
-    "schema_code", "expected_revision", "missing_columns",
+    "schema_code", "expected_revision", "missing_columns", "timed_out", "timeout_reason",
 }
 
 
