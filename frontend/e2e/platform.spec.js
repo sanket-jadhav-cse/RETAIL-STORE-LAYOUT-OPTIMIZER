@@ -214,6 +214,86 @@ test("all nine screens at six widths, touch navigation, back/forward and table s
   expect(await page.evaluate(()=>location.hash)).toBe(savedHash);
 });
 
+test("results screens fit six widths and report shows API rationale", async ({ page }) => {
+  await setup(page);
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  const distinctive = "Stored API rationale: keep this exact sentence, including direction A only.";
+  const second = "Another stored rationale for the second recommendation.";
+  const pairs = fixture.pairs.slice(0, 3).map((pair, index) => ({
+    ...pair,
+    rationale: [distinctive, second, ""][index],
+  }));
+  await page.route("**/report?**", (route) =>
+    route.fulfill({
+      json: {
+        dataset: fixture.dataset,
+        run: fixture.run,
+        recommendations: { items: pairs, total: pairs.length },
+        review: "Conceptual adjacency only.",
+      },
+    }),
+  );
+  await page.goto("/");
+  for (const width of [360, 390, 768, 1024, 1440, 1920]) {
+    await page.setViewportSize({ width, height: 900 });
+    for (const name of ["Association Rules", "Product Relationship Map", "Reports"]) {
+      await navigate(page, name);
+      await noOverflow(page, expect);
+      const metadata = page.locator(".run-context-metadata");
+      await expect(metadata).toBeVisible();
+      expect(await metadata.evaluate((el) => el.getBoundingClientRect().right)).toBeLessThanOrEqual(width);
+      if (width === 360 && name === "Association Rules") {
+        const original = await metadata.textContent();
+        await metadata.evaluate((el) => { el.textContent += " VERY_LONG_UNBROKEN_RUN_METADATA_VALUE_12345678901234567890"; });
+        await noOverflow(page, expect);
+        await metadata.evaluate((el, value) => { el.textContent = value; }, original);
+      }
+      if (name === "Association Rules" || name === "Reports") {
+        const table = page.getByRole("region", {
+          name: name === "Reports" ? "Scrollable recommendation report" : "Scrollable association rules",
+        });
+        await expect(table).toBeVisible();
+        if (width <= 390)
+          expect(await table.evaluate((el) => el.scrollWidth > el.clientWidth)).toBe(true);
+      }
+      if (name === "Product Relationship Map") {
+        const zoom = page.getByRole("button", { name: "Zoom in" });
+        await expect(zoom).toBeVisible();
+        const box = await zoom.boundingBox();
+        expect(box.x).toBeGreaterThanOrEqual(0);
+        expect(box.x + box.width).toBeLessThanOrEqual(width + 1);
+        await zoom.click();
+        await page.getByRole("button", { name: "Reset view" }).click();
+      }
+      if (name === "Reports") {
+        const rows = page.locator(".recommendation-table tbody tr");
+        await expect(rows).toHaveCount(3);
+        await expect(rows.nth(0).locator(".recommendation-rationale")).toHaveText(distinctive);
+        await expect(rows.nth(1).locator(".recommendation-rationale")).toHaveText(second);
+        await expect(rows.nth(2).locator(".recommendation-rationale")).toHaveText("Rationale unavailable for this recommendation.");
+        await expect(page.getByRole("button", { name: "Export complete CSV" })).toBeVisible();
+      }
+    }
+  }
+});
+
+test("report rationale matches the full-data API fixture and CSV remains available", async ({ page }) => {
+  await setup(page);
+  await page.goto("/");
+  const response = page.waitForResponse((r) => r.url().includes("/report?") && r.status() === 200);
+  await navigate(page, "Reports");
+  const apiReport = await (await response).json();
+  const rows = page.locator(".recommendation-table tbody tr");
+  for (const [index, pair] of apiReport.recommendations.items.slice(0, 2).entries()) {
+    await expect(rows.nth(index).locator(".recommendation-rationale")).toHaveText(pair.rationale);
+    await expect(rows.nth(index)).toContainText(pair.name_a);
+    await expect(rows.nth(index)).toContainText(pair.name_b);
+  }
+  const download = page.waitForEvent("download");
+  await page.getByRole("button", { name: "Export complete CSV" }).click();
+  expect((await download).suggestedFilename()).toContain("recommendations-");
+});
+
 test("Account cold entry is isolated and profile actions never invalidate analytics", async ({
   page,
 }) => {
