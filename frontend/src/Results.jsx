@@ -285,9 +285,10 @@ export function ResultsScreen({
                       <td className="numeric">
                         <span className="lift-badge">{p.lift.toFixed(3)}</span>
                       </td>
-                      <td>
-                        Co-purchased in {pct(p.support)} of baskets; lift{" "}
-                        {p.lift.toFixed(2)}. Review for merchandising.
+                      <td className="recommendation-rationale">
+                        {typeof p.rationale === "string" && p.rationale.trim()
+                          ? p.rationale
+                          : "Rationale unavailable for this recommendation."}
                       </td>
                     </tr>
                   ))}

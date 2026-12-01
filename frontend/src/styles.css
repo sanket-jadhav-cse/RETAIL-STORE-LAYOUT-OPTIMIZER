@@ -2557,6 +2557,9 @@ th {
   display: block;
   font-size: 11px;
 }
+.run-context-metadata {
+  overflow-wrap: anywhere;
+}
 .run-context > button {
   max-width: 45%;
   overflow: hidden;
@@ -2620,6 +2623,9 @@ th {
 .recommendation-table td:last-child {
   max-width: 220px;
   font-size: 11px;
+}
+.recommendation-rationale {
+  overflow-wrap: anywhere;
 }
 .rules-table {
   min-width: 650px;

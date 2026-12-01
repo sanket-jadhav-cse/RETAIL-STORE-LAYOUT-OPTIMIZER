@@ -24,7 +24,7 @@ export default function AnalyticsPage({
           selectedName={run?.name}
           onSelect={onRun}
         />
-        <div>
+        <div className="run-context-metadata">
           {!run && <strong>Select a saved analysis</strong>}
           {run && (
             <span className="muted">
